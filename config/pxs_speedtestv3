@@ -1,0 +1,113 @@
+# pXs-Speedtest v3 native UCI defaults
+
+config speedtest 'general'
+
+    #| Test mode
+    #| 0 = Idle latency only (requires test_idle enabled)
+    #| 1 = Sequential download and upload
+    #| 2 = Concurrent download and upload
+    option test_speed '2'
+
+    #| Duration in seconds per throughput phase.
+    #| Sequential mode runs this duration twice.
+    option speed_duration '60'
+
+    #| Duration in seconds for explicitly enabled idle testing.
+    option idle_duration '30'
+
+    #| Enable explicit idle latency measurement.
+    #| 0 = Disabled | 1 = Enabled
+    option test_idle '0'
+
+    #| Automatically collect idle latency before throughput testing.
+    #| Applies when test_idle is disabled.
+    #| 0 = Disabled | 1 = Enabled
+    option auto_baseline '1'
+
+    #| Automatic baseline measurement duration in seconds.
+    #| Sequential phases share the same baseline.
+    option baseline_duration '15'
+
+    #| Number of parallel iperf3 streams per direction.
+    option max_streams '4'
+
+    #| Primary ICMP latency measurement target.
+    option ping_host1 '8.8.8.8'
+
+    #| Secondary ICMP latency measurement target.
+    option ping_host2 '1.1.1.1'
+
+    #| Tertiary ICMP latency measurement target.
+    option ping_host3 '9.9.9.9'
+
+    #| Primary iperf3 server hostname or IP address.
+    option iperf_host 'speedtest.nyc1.us.leaseweb.net'
+
+    #| Initial iperf3 TCP port.
+    #| Valid range 1-65535.
+    option iperf_port '5201'
+
+    #| Attempt alternate ports on eligible busy/refused failures.
+    #| 0 = Disabled | 1 = Enabled
+    option iperf_fallback_enabled '1'
+
+    #| Inclusive fallback port range in ascending order.
+    #| Maximum 16 ports.
+    option iperf_fallback_range '5201-5210'
+
+    #| Attempt alternate servers after eligible primary failures.
+    #| 0 = Disabled | 1 = Enabled
+    option iperf_host_fallback_enabled '0'
+
+    #| Alternate iperf3 servers in preferred attempt order.
+    #| Maximum 8 entries. One hostname or IP per entry.
+
+    #| Fallback server 1
+    list iperf_fallback_hosts 'nyc.speedtest.clouvider.net'
+
+    #| Fallback server 2
+    list iperf_fallback_hosts 'ash.speedtest.clouvider.net'
+
+    #| Fallback server 3
+    list iperf_fallback_hosts 'spd-uswb.hostkey.com'
+
+    #| Fallback server 4
+    list iperf_fallback_hosts 'speedtest.nocix.net'
+
+    #| Interactive measurement progress display.
+    #| 0 = Countdown | 1 = Progress bar
+    #| Automatically suppressed in cron mode.
+    option show_progress '1'
+
+    #| Network protocol for measurements.
+    #| -4 = IPv4 | -6 = IPv6
+    option test_proto '-4'
+
+
+config export 'export'
+
+    #| Master switch for result exports.
+    #| 0 = Disabled | 1 = Enabled
+    option enabled '0'
+
+    #| Absolute filesystem path for exported results.
+    option directory '/www/speed-results/data'
+
+    #| Append measurement records to history.csv.
+    #| 0 = Disabled | 1 = Enabled
+    option csv '1'
+
+    #| Append structured measurement records to history.jsonl.
+    #| 0 = Disabled | 1 = Enabled
+    option jsonl '1'
+
+    #| Export individual performance JSON files containing
+    #| ping samples, CPU telemetry and available Autorate data.
+    #| 0 = Disabled | 1 = Enabled
+    option performance '1'
+
+    #| Published performance JSON file permissions.
+    #| 0600 = Owner read/write only
+    #| 0644 = Owner read/write, group and others read-only
+    #| Temporary staging files always remain private.
+    option performance_mode '0644'

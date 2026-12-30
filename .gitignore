@@ -1,0 +1,13 @@
+/tmp/
+*.tmp
+*.bak
+.previous.*
+results/
+*.csv
+*.jsonl
+*.log
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~

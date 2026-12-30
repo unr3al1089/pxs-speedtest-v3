@@ -1,0 +1,3328 @@
+#!/bin/sh
+# shellcheck disable=SC2034
+set -o pipefail
+# Keep parsed values and machine-readable decimals independent of the caller.
+export LC_ALL=C
+# pXs-Speedtest v3.0 — standalone OpenWrt/BusyBox iperf3 diagnostics beta
+PXS_SPEEDTEST_VERSION="v3.2.0"
+PXS_SCRIPT="pXs-Speedtest-v3"
+
+############################################
+#        Protect Running Script            #
+############################################
+# Noninteractive or NO_COLOR output is plain text for Grafana, cron and logging.
+# RTT colors: green <=20 ms; cyan <=40; orange <=75; red <=150; bright red >150.
+color_on=${PXS_COLOR:-true}
+PXS_NO_COLOR=0
+for pxs_arg in "$@"; do
+    case "$pxs_arg" in
+        --) break ;;
+        --no-color) PXS_NO_COLOR=1 ;;
+    esac
+done
+PXS_COLOR_ENABLED=0
+DEBUGGING=0
+PXS_AUTORATE_ENABLED=0
+PXS_AUTORATE_STATE='unknown'
+PXS_AUTORATE_CONFIG_JSON=''
+PXS_AUTORATE_FILE=''
+PXS_AUTORATE_PID=''
+PXS_AUTORATE_STATS=''
+PXS_AUTORATE_SAMPLE_INTERVAL=1
+PXS_AUTORATE_STATE_MAX_AGE=5
+if [ "$PXS_NO_COLOR" = 0 ] && [ "$color_on" = true ] && [ -t 1 ] \
+    && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != dumb ]; then
+    PXS_COLOR_ENABLED=1
+    C_RESET=$(printf '\033[0m')
+    C_BOLD=$(printf '\033[1m')
+    C_GREEN=$(printf '\033[1;32m')
+    C_CYAN=$(printf '\033[1;36m')
+    C_BLUE=$(printf '\033[1;34m')
+    C_PURPLE=$(printf '\033[1;35m')
+    C_ORANGE=$(printf '\033[38;5;208m')
+    C_YELLOW=$(printf '\033[1;33m')
+    C_RED=$(printf '\033[0;31m')
+    C_BRIGHT_RED=$(printf '\033[1;31m')
+    C_MUTED=$(printf '\033[0;37m')
+    C_WHITE=$(printf '\033[0;97m')
+else
+    C_RESET='' C_BOLD='' C_GREEN='' C_CYAN='' C_BLUE='' C_PURPLE=''
+    C_ORANGE='' C_YELLOW='' C_RED='' C_BRIGHT_RED='' C_MUTED='' C_WHITE=''
+fi
+
+pxs_line() {
+    printf '%s%s%s\n' "$C_BLUE" '----------------------------------------------------------' "$C_RESET"
+}
+pxs_heading() {
+    printf '\n%s%s[ %s ]%s\n' "$C_PURPLE" "$C_BOLD" "$1" "$C_RESET"
+    pxs_line
+}
+# Center the visible title, independent of ANSI byte lengths.
+pxs_report_title() {
+    local rule='=========================================================='
+    local title="pXs-Speedtest $PXS_SPEEDTEST_VERSION | $1" pad
+    pad=$(( (${#rule} - ${#title}) / 2 ))
+    [ "$pad" -ge 0 ] || pad=0
+    printf '\n%s%s%s\n' "$C_BLUE" "$rule" "$C_RESET"
+    printf '%*s%spXs-Speedtest %s%s%s | %s%s%s\n' "$pad" '' \
+        "$C_CYAN" "$C_GREEN" "$PXS_SPEEDTEST_VERSION" "$C_RESET" "$C_PURPLE" "$1" "$C_RESET"
+    printf '%s%s%s\n' "$C_BLUE" "$rule" "$C_RESET"
+}
+
+pxs_clear_screen() {
+    [ "${CRON_MODE:-0}" = 0 ] && [ "$PXS_COLOR_ENABLED" = 1 ] && [ -t 1 ] && [ -n "${TERM:-}" ] \
+        && [ "$TERM" != dumb ] && command -v clear >/dev/null 2>&1 || return 0
+    clear 2>/dev/null || :
+}
+pxs_render_status() {
+    printf '%s[%s]%s %s\n' "$2" "$1" "$C_RESET" "$3"
+}
+# Keep the v3 renderer authoritative; pxs-logger is a separate, quiet sink.
+# Do not call the logger from the timer or the autorate sampling loop.
+pxs_logging_load() {
+    PXS_LOGGER_BIN=$(command -v pxs-logger 2>/dev/null) || PXS_LOGGER_BIN=''
+    if [ ! -f "$PXS_LOGGER_BIN" ] || [ ! -x "$PXS_LOGGER_BIN" ]; then
+        PXS_LOGGER_BIN=''
+    fi
+    LOG_WARNINGS=${LOG_WARNINGS:-0}
+    LOG_ERRORS=${LOG_ERRORS:-1}
+    LOG_CRITICAL=${LOG_CRITICAL:-1}
+    LOG_NOTICE=${LOG_NOTICE:-0}
+    LOG_INFO=${LOG_INFO:-0}
+    export LOG_WARNINGS LOG_ERRORS LOG_CRITICAL LOG_NOTICE LOG_INFO
+    pxs_log() {
+        [ "$PXS_LOG_ACTIVE" = 1 ] || return 0
+        local severity="$1" message escaped
+        shift
+        # Keep both sinks single-line. BusyBox tr needs explicit octal ranges.
+        message=$(printf '%s' "$*" | tr '\r\n\t' '   ' | tr -d '\000-\037\177')
+        if [ -n "$PXS_LOGGER_BIN" ]; then
+            # Only the shared logger renders backslash escapes with printf %b.
+            escaped=$(printf '%s' "$message" | sed 's/\\/\\\\/g')
+            ENABLE_COLOR=0 "$PXS_LOGGER_BIN" log "$severity" "[$PXS_SCRIPT] $escaped" >/dev/null 2>&1 && return 0
+        fi
+        # Leave interactive presentation to the existing BLACKWALL renderer.
+        if [ -t 1 ] && [ -t 2 ]; then return 0; fi
+        # A failed sink must never override the benchmark's status.
+        printf '[%s] [%s] %s\n' "$PXS_SCRIPT" "$severity" "$message" >&2 || :
+    }
+    p_log() { pxs_log log "$*"; }
+    p_info() { pxs_log info "$*"; }
+    p_warn() { pxs_log warn "$*"; }
+    p_error() { pxs_log error "$*"; }
+    p_critical() { pxs_log critical "$*"; }
+    p_notice() { pxs_log notice "$*"; }
+}
+
+# Preserve read-only checks and informational invocations. The logger
+# creates its own log files, so these invocations must not call it.
+PXS_LOG_ACTIVE=1
+for pxs_arg in "$@"; do
+    case "$pxs_arg" in
+        --check|--help|--version) PXS_LOG_ACTIVE=0 ;;
+        --) break ;;
+    esac
+done
+pxs_logging_load
+
+pxs_note() { printf '%s[INFO]%s %s\n' "$C_CYAN" "$C_RESET" "$1"; p_info "$1"; }
+pxs_warning() { printf '%s[WARN]%s %s\n' "$C_ORANGE" "$C_RESET" "$1"; p_warn "$1"; }
+pxs_success() { printf '%s[PASS]%s %s\n' "$C_GREEN" "$C_RESET" "$1"; p_log "$1"; }
+pxs_error() { printf '%s[FAIL]%s %s\n' "$C_BRIGHT_RED" "$C_RESET" "$1" >&2; p_error "$1"; }
+pxs_debug() { printf '%s[DEBUG]%s %s\n' "$C_BLUE" "$C_RESET" "$1"; pxs_log debug "$1"; }
+pxs_prompt() {
+    if [ -t 2 ]; then
+        printf '%s%s%s' "$C_CYAN" "$1" "$C_RESET" >&2
+    else
+        printf '%s' "$1" >&2
+    fi
+}
+pxs_field() {
+    # $1 = field name, $2 = value, $3 = optional color
+    printf '  %s%-18s%s : %s%s%s\n' "$C_MUTED" "$1" "$C_RESET" "${3:-$C_CYAN}" "$2" "$C_RESET"
+}
+# Read-only QoSmate diagnostics. Never change the service from this script.
+# A configured enabled flag is not sufficient to prove the scheduler is applied.
+pxs_qos_overview() {
+    # Collect metadata even for idle-only tests, where configuration panels are hidden.
+    local show_overview="${1:-1}"
+    local enabled='' configured='' wan='eth1' runtime='' live_state='' mode_label='' mode2_label='' mode3_label=''
+    local state_color="$C_ORANGE" config_label='Unavailable'
+    local game='' nongame='' game_up='' down_rate='' up_rate='' game_down=''
+    local washup='' washdown='' dscpwashing_state='' dscpwashing=''
+    local autorate_enabled='' autorate='Unknown' ar_color="$C_YELLOW" wan_candidate=''
+    local wstate_color="$C_YELLOW" wash_color="$C_YELLOW"
+    if command -v uci > /dev/null 2>&1; then
+        autorate_enabled=$(uci -q get qosmate.autorate.enabled 2> /dev/null || :)
+        enabled=$(uci -q get qosmate.global.enabled 2> /dev/null || :)
+        configured=$(uci -q get qosmate.settings.ROOT_QDISC 2> /dev/null || :)
+        game=$(uci -q get qosmate.hfsc.gameqdisc 2> /dev/null || :)
+        nongame=$(uci -q get qosmate.hfsc.nongameqdisc 2> /dev/null || :)
+        washup=$(uci -q get qosmate.advanced.WASHDSCPUP 2> /dev/null || :)
+        washdown=$(uci -q get qosmate.advanced.WASHDSCPDOWN 2> /dev/null || :)
+        down_rate=$(uci -q get qosmate.settings.DOWNRATE 2> /dev/null || :)
+        up_rate=$(uci -q get qosmate.settings.UPRATE 2> /dev/null || :)
+        game_up=$(uci -q get qosmate.hfsc.GAMEUP 2> /dev/null || :)
+        game_down=$(uci -q get qosmate.hfsc.GAMEDOWN 2> /dev/null || :)
+        # Prefer an explicitly defined WAN device; default to the known pXs-Net eth1.
+        wan_candidate=$(uci -q get network.wan.device 2> /dev/null || :)
+        case "$wan_candidate" in '' | *[!a-zA-Z0-9_.:-]*) ;; *) wan="$wan_candidate" ;; esac
+    fi
+    [ -n "$autorate_enabled" ] || autorate_enabled='unknown'
+    case "$autorate_enabled" in
+        0) autorate='Disabled'; ar_color="$C_RED" ;;
+        1) autorate='Enabled'; ar_color="$C_GREEN" ;;
+    esac
+    [ -n "$configured" ] || configured='unknown'
+    case "$configured" in
+        hfsc) mode_label='HFSC' ;;
+        cake) mode_label='CAKE' ;;
+        *) mode_label=$(printf '%s' "$configured" | tr '[:lower:]' '[:upper:]') ;;
+    esac
+    [ -n "$game" ] || game='Unknown'
+    case "$game" in
+        fq_codel) mode3_label="FQ_CODEL" ;;
+        pfifo) mode3_label="PFIFO" ;;
+        bfifo) mode3_label="BFIFO" ;;
+        red) mode3_label="RED" ;;
+        netem) mode3_label="NETEM" ;;
+        *) mode3_label=$(printf '%s' "$game" | tr '[:lower:]' '[:upper:]') ;;
+    esac
+    [ -n "$nongame" ] || nongame='Unknown'
+    case "$nongame" in
+        fq_codel) mode2_label="FQ_CODEL" ;;
+        cake) mode2_label="CAKE" ;;
+        *) mode2_label=$(printf '%s' "$nongame" | tr '[:lower:]' '[:upper:]') ;;
+    esac
+    case "$washup:$washdown" in
+        1:1)
+            dscpwashing_state='Upstream and Downstream'
+            dscpwashing=1
+            wstate_color="$C_CYAN"
+            ;;
+        1:0)
+            dscpwashing_state='Upstream Only'
+            dscpwashing=1
+            wstate_color="$C_PURPLE"
+            ;;
+        0:1)
+            dscpwashing_state='Downstream Only'
+            dscpwashing=1
+            wstate_color="$C_PURPLE"
+            ;;
+        0:0)
+            dscpwashing_state='Disabled'
+            dscpwashing=0
+            wstate_color="$C_RED"
+            ;;
+        *)
+            dscpwashing_state='Unknown'
+            dscpwashing='Unknown'
+            wstate_color="$C_YELLOW"
+            ;;
+    esac
+    case "$dscpwashing" in
+        1) dscpwashing='Enabled'; wash_color="$C_GREEN" ;;
+        0) dscpwashing='Disabled'; wash_color="$C_RED" ;;
+    esac
+    case "$enabled" in
+        1) config_label='ENABLED' ;;
+        0) config_label='NO' ;;
+        *) config_label='Unknown' ;;
+    esac
+    if command -v tc > /dev/null 2>&1; then
+        runtime=$(tc qdisc show dev "$wan" 2> /dev/null | awk '
+            $1 == "qdisc" && $4 == "root" {print $2; exit}
+        ')
+    fi
+    [ -n "$runtime" ] || runtime='unavailable'
+    # Record a read-only snapshot for structured result exports. The active
+    # WAN queue discipline, not a persisted UCI enable flag, is decisive.
+    PXS_QOS_MODE="$mode_label"
+    PXS_QDISC="$runtime"
+    PXS_QOS_STATE='Unknown'
+    case "$runtime" in
+        hfsc | cake)
+            # Treat a configuration/runtime mismatch as unverified, not ON.
+            if [ "$enabled" = 1 ] && [ "$runtime" = "$configured" ]; then
+                PXS_QOS_STATE='on'
+            fi
+            ;;
+        unavailable) PXS_QOS_STATE='Unknown' ;;
+        *) PXS_QOS_STATE='off' ;;
+    esac
+    if [ "$PXS_QOS_STATE" = on ]; then
+        live_state='Running'
+        state_color="$C_GREEN"
+    elif [ "$enabled" = 0 ]; then
+        case "$runtime" in
+            hfsc | cake)
+                live_state='Disabled but active shaper detected'
+                state_color="$C_ORANGE"
+                ;;
+            *)
+                live_state='Disabled'
+                state_color="$C_RED"
+                ;;
+        esac
+    elif [ "$enabled" = 1 ]; then
+        case "$runtime" in
+            unavailable) live_state='Enabled but runtime not confirmed' ;;
+            *) live_state='Configured to be enabled but not running' ;;
+        esac
+        state_color="$C_ORANGE"
+    else
+        case "$runtime" in
+            hfsc | cake) live_state='QoSmate config unavailable' ;;
+            unavailable) live_state='Could not read QoSmate config' ;;
+            *) live_state='QoSmate config unavailable' ;;
+        esac
+    fi
+    PXS_SUMMARY_QOS=$live_state
+    if [ "$PXS_QOS_STATE" = on ]; then
+        PXS_SUMMARY_QOS=$mode_label
+        if [ "$configured" = hfsc ]; then
+            PXS_SUMMARY_QOS="$mode_label | $mode3_label | $mode2_label"
+        fi
+    fi
+    if [ "$show_overview" = 1 ]; then
+        pxs_heading 'QoS Configuration'
+        pxs_field 'QoS status' "$live_state" "$state_color"
+        if [ "$config_label" = "ENABLED" ]; then
+            if [ "$enabled" = 1 ]; then
+                pxs_field "Autorate" "$autorate" "$ar_color"
+                pxs_field "Root Qdisc" "$mode_label" "$C_PURPLE"
+                pxs_field "Game Qdisc" "$mode3_label" "$C_PURPLE"
+                pxs_field 'Normal Qdisc' "$mode2_label" "$C_PURPLE"
+                if [ -n "$down_rate" ]; then
+                    pxs_field 'Download Rate' "$down_rate" "$C_CYAN"
+                else
+                    pxs_field 'Download Rate' "unknown" "$C_YELLOW"
+                fi
+                if [ -n "$up_rate" ]; then
+                    pxs_field 'Upload Rate' "$up_rate" "$C_CYAN"
+                else
+                    pxs_field 'Upload Rate' "unknown" "$C_YELLOW"
+                fi
+                if [ -n "$game_down" ]; then
+                    pxs_field 'Game Down Rate' "$game_down" "$C_CYAN"
+                else
+                    pxs_field 'Game Down Rate' "unknown" "$C_YELLOW"
+                fi
+                if [ -n "$game_up" ]; then
+                    pxs_field 'Game Up Rate' "$game_up" "$C_CYAN"
+                else
+                    pxs_field 'Game Up Rate' "unknown" "$C_YELLOW"
+                fi
+                if [ -n "$dscpwashing" ]; then
+                    pxs_field 'DSCP Washing' "$dscpwashing" "$wash_color"
+                    if [ "$dscpwashing" = "Enabled" ]; then
+                        pxs_field "DSCP Wash State" "$dscpwashing_state" "$wstate_color"
+                    fi
+                else
+                    pxs_field 'DSCP Washing' "Unknown" "$C_YELLOW"
+                fi
+            fi
+            if [ "$enabled" = 1 ] && [ "$runtime" != "$configured" ]; then
+                pxs_warning 'QoSmate is enabled, but the active WAN root qdisc could not be verified.'
+            fi
+        else
+            :
+        fi
+    fi
+    PXS_AUTORATE_ENABLED=0
+    case "$autorate" in
+        Enabled) PXS_AUTORATE_STATE=on ;;
+        Disabled) PXS_AUTORATE_STATE=off ;;
+        *) PXS_AUTORATE_STATE=unknown ;;
+    esac
+    if [ "$autorate" = "Enabled" ]; then
+        PXS_AUTORATE_ENABLED=1
+        local fhist_color
+        local reflectors flash_history log_changes ar_interval lat_dec_thresh lat_inc_thresh r_decrease r_increase adj_up adj_down ref_count
+        local min_uprate min_downrate max_uprate max_downrate base_downrate base_uprate
+        local ul_rate_display dl_rate_display ul_rate_color dl_rate_color
+        local base_uprate_color base_downrate_color max_uprate_color max_downrate_color
+        local base_uprate_display base_downrate_display max_uprate_display max_downrate_display
+        local log_changes_color fhist_loc_color hist_loc lat_inc_color lat_dec_color ar_int_color
+        local reflector
+        if command -v uci > /dev/null 2>&1; then
+            reflectors=$(uci -q get qosmate.autorate.reflectors 2> /dev/null || :)
+            flash_history=$(uci -q get qosmate.autorate.flash_history 2> /dev/null || :)
+            log_changes=$(uci -q get qosmate.autorate.log_changes 2> /dev/null || :)
+            ar_interval=$(uci -q get qosmate.autorate.interval 2> /dev/null || :)
+            lat_inc_thresh=$(uci -q get qosmate.autorate.latency_increase_threshold 2> /dev/null || :)
+            lat_dec_thresh=$(uci -q get qosmate.autorate.latency_decrease_threshold 2> /dev/null || :)
+            r_increase=$(uci -q get qosmate.autorate.refractory_increase 2> /dev/null || :)
+            r_decrease=$(uci -q get qosmate.autorate.refractory_decrease 2> /dev/null || :)
+            adj_up=$(uci -q get qosmate.autorate.adjust_up_factor 2> /dev/null || :)
+            adj_down=$(uci -q get qosmate.autorate.adjust_down_factor 2> /dev/null || :)
+            min_uprate=$(uci -q get qosmate.autorate.min_ul_rate 2> /dev/null || :)
+            min_downrate=$(uci -q get qosmate.autorate.min_dl_rate 2> /dev/null || :)
+            max_uprate=$(uci -q get qosmate.autorate.max_ul_rate 2> /dev/null || :)
+            max_downrate=$(uci -q get qosmate.autorate.max_dl_rate 2> /dev/null || :)
+            base_uprate=$(uci -q get qosmate.autorate.base_ul_rate 2> /dev/null || :)
+            base_downrate=$(uci -q get qosmate.autorate.base_dl_rate 2> /dev/null || :)
+        fi
+        # Save the same raw UCI values used by the overview before display
+        # formatting truncates rates or inserts ANSI colors. This captures
+        # configured settings at test startup, not the daemon's live state.
+        if [ "$PXS_EXPORT" = 1 ] && [ "$PXS_EXPORT_PERFORMANCE" = 1 ] && command -v jq >/dev/null 2>&1; then
+            PXS_AUTORATE_CONFIG_JSON=$(jq -cn \
+                --arg interval "$ar_interval" \
+                --arg reflectors "$reflectors" \
+                --arg history "$flash_history" \
+                --arg logging "$log_changes" \
+                --arg configured_ul "$up_rate" --arg configured_dl "$down_rate" \
+                --arg base_ul "$base_uprate" --arg base_dl "$base_downrate" \
+                --arg min_ul "$min_uprate" --arg min_dl "$min_downrate" \
+                --arg max_ul "$max_uprate" --arg max_dl "$max_downrate" \
+                --arg inc "$lat_inc_thresh" --arg dec "$lat_dec_thresh" \
+                --arg wait_inc "$r_increase" --arg wait_dec "$r_decrease" \
+                --arg factor_inc "$adj_up" --arg factor_dec "$adj_down" '
+                # OpenWrt jq may be built without Oniguruma. Use only
+                # core string and numeric operations, not regex functions.
+                def number($v): ($v|split(".")) as $parts
+                    | if ($parts|length)<=2 and all($parts[]; length>0 and all(explode[]; .>=48 and .<=57))
+                      then (try ($v|tonumber) catch null) else null end;
+                def words: explode
+                    | map(if .>=9 and .<=13 then 32 else . end)
+                    | implode | split(" ") | map(select(length>0));
+                def flag($v): if $v=="1" then true elif $v=="0" then false else null end;
+                def rate($v;$pct): if $v=="" then {mode:"auto",percent_of_configured:$pct,kbps:null}
+                    elif number($v)!=null then {mode:"fixed",percent_of_configured:null,kbps:number($v)}
+                    else {mode:"unknown",percent_of_configured:null,kbps:null} end;
+                {
+                    interval_ms:number($interval),
+                    reflectors:($reflectors|words),
+                    log_changes:flag($logging),
+                    persistent_history:(if $history=="" then false else flag($history) end),
+                    history_location:(if $history=="1" then "/etc/qosmate.d/autorate_hourly.csv"
+                        elif $history=="0" or $history=="" then "/tmp/qosmate-autorate-history" else null end),
+                    configured_ul_kbps:number($configured_ul),
+                    configured_dl_kbps:number($configured_dl),
+                    base_ul:rate($base_ul;100),base_dl:rate($base_dl;100),
+                    min_ul:rate($min_ul;25),min_dl:rate($min_dl;25),
+                    max_ul:rate($max_ul;105),max_dl:rate($max_dl;105),
+                    increase_threshold_ms:number($inc),decrease_threshold_ms:number($dec),
+                    increase_wait_seconds:number($wait_inc),decrease_wait_seconds:number($wait_dec),
+                    increase_factor_pct:number($factor_inc),decrease_factor_pct:number($factor_dec)
+                }') || PXS_AUTORATE_CONFIG_JSON=''
+        fi
+        [ "$show_overview" = 1 ] || return 0
+        if [ -n "$base_uprate" ]; then
+            if [ "$base_uprate" -ge 1000 ]; then
+                base_uprate="$((base_uprate / 1000))"
+                base_uprate_color="$C_GREEN"
+                base_uprate_display="${C_MUTED}Mbps${C_RESET}"
+            else
+                base_uprate_color="$C_GREEN"
+                base_uprate_display="${C_MUTED}Kbps${C_RESET}"
+            fi
+        else
+            base_uprate="${C_CYAN}Auto${C_RESET} | 100% of configured upload rate"
+            base_uprate_color="$C_WHITE"
+            base_uprate_display=''
+        fi
+        if [ -n "$base_downrate" ]; then
+            if [ "$base_downrate" -ge 1000 ]; then
+                base_downrate="$((base_downrate / 1000))"
+                base_downrate_color="$C_GREEN"
+                base_downrate_display="${C_MUTED}Mbps${C_RESET}"
+            else
+                base_downrate_color="$C_GREEN"
+                base_downrate_display="${C_MUTED}Kbps${C_RESET}"
+            fi
+        else
+            base_downrate="${C_CYAN}Auto${C_RESET} | 100% of configured download rate"
+            base_downrate_color="$C_MUTED"
+            base_downrate_display=''
+        fi
+        if [ -n "$max_uprate" ]; then
+            if [ "$max_uprate" -ge 1000 ]; then
+                max_uprate="$((max_uprate / 1000))"
+                max_uprate_color="$C_CYAN"
+                max_uprate_display="${C_MUTED}Mbps${C_RESET}"
+            else
+                max_uprate_color="$C_GREEN"
+                max_uprate_display="${C_MUTED}Kbps${C_RESET}"
+            fi
+        else
+            max_uprate="${C_CYAN}Auto${C_RESET} | 105% of configured upload rate"
+            max_uprate_color="$C_MUTED"
+            max_uprate_display=''
+        fi
+        if [ -n "$max_downrate" ]; then
+            if [ "$max_downrate" -ge 1000 ]; then
+                max_downrate="$((max_downrate / 1000))"
+                max_downrate_color="$C_CYAN"
+                max_downrate_display="${C_MUTED}Mbps${C_RESET}"
+            else
+                max_downrate_color="$C_CYAN"
+                max_downrate_display="${C_MUTED}Kbps${C_RESET}"
+            fi
+        else
+            max_downrate="${C_CYAN}Auto${C_RESET} | 105% of configured download rate"
+            max_downrate_color="$C_MUTED"
+            max_downrate_display=''
+        fi
+        if [ -n "$min_uprate" ]; then
+            if [ "$min_uprate" -ge 1000 ]; then
+                min_uprate="$((min_uprate / 1000))"
+                ul_rate_color="$C_CYAN"
+                ul_rate_display="${C_MUTED}Mbps${C_RESET}"
+            else
+                ul_rate_color="$C_CYAN"
+                ul_rate_display="${C_MUTED}Kbps${C_RESET}"
+            fi
+        else
+            min_uprate="${C_CYAN}Auto${C_RESET} | 25% of configured upload rate"
+            ul_rate_color="$C_MUTED"
+            ul_rate_display=''
+        fi
+        if [ -n "$min_downrate" ]; then
+            if [ "$min_downrate" -ge 1000 ]; then
+                min_downrate="$((min_downrate / 1000))"
+                dl_rate_color="$C_CYAN"
+                dl_rate_display="${C_MUTED}Mbps${C_RESET}"
+            else
+                dl_rate_display="${C_MUTED}Kbps${C_RESET}"
+                dl_rate_color="$C_CYAN"
+            fi
+        else
+            min_downrate="${C_CYAN}Auto${C_RESET} | 25% of configured download rate"
+            dl_rate_color="$C_MUTED"
+            dl_rate_display=''
+        fi
+        case "$log_changes" in
+            0) log_changes="Disabled"; log_changes_color="$C_RED" ;;
+            1) log_changes="Enabled"; log_changes_color="$C_GREEN" ;;
+            *) log_changes="Unknown"; log_changes_color="$C_YELLOW" ;;
+        esac
+        case "$flash_history" in
+            0|'') flash_history="Disabled"; fhist_color="$C_RED"; hist_loc="/tmp/qosmate-autorate-history"; fhist_loc_color="$C_CYAN" ;;
+            1) flash_history="Enabled"; fhist_color="$C_GREEN"; hist_loc="/etc/qosmate.d/autorate_hourly.csv"; fhist_loc_color="$C_CYAN" ;;
+            *) flash_history="Unknown"; fhist_color="$C_YELLOW"; hist_loc="Unknown"; fhist_loc_color="$C_YELLOW" ;;
+        esac
+        if [ ! -n "$lat_inc_thresh" ]; then
+            lat_inc_thresh="Unknown"
+            lat_inc_color="$C_YELLOW"
+        else
+            lat_inc_color="$C_CYAN"
+        fi
+        if [ ! -n "$lat_dec_thresh" ]; then
+            lat_dec_thresh="Unknown"
+            lat_dec_color="$C_YELLOW"
+        else
+            lat_dec_color="$C_CYAN"
+        fi
+        if [ ! -n "$ar_interval" ]; then
+            ar_interval="Unknown"
+            ar_int_color="$C_YELLOW"
+        else
+            ar_int_color="$C_CYAN"
+        fi
+        pxs_heading "QoS Autorate Configuration"
+        pxs_field "Autorate" "$autorate" "$ar_color"
+        pxs_field "Log Changes" "$log_changes" "$log_changes_color"
+        if [ -n "$reflectors" ]; then
+            ref_count=1
+            for reflector in ${reflectors:-8.8.8.8 1.1.1.1 8.8.4.4 1.0.0.1}; do 
+                pxs_field "Reflection Host $ref_count" "$reflector" "$C_CYAN"
+                ref_count=$((ref_count + 1 ))
+            done
+        fi
+        pxs_field "Persistent History" "$flash_history" "$fhist_color"
+        pxs_field "Autorate Interval" "$ar_interval ${C_MUTED}ms${C_RESET}" "$ar_int_color"
+        pxs_field "Base UL Rate" "$base_uprate ${C_MUTED}$base_uprate_display${C_RESET}" "$base_uprate_color"
+        pxs_field "Base DL Rate" "$base_downrate ${C_MUTED}$base_downrate_display${C_RESET}" "$base_downrate_color"
+        pxs_field "Min UL Rate" "$min_uprate ${C_MUTED}$ul_rate_display${C_RESET}" "$ul_rate_color"
+        pxs_field "Max UL Rate" "$max_uprate ${C_MUTED}$max_uprate_display${C_RESET}" "$max_uprate_color"
+        pxs_field "Min DL Rate" "$min_downrate ${C_MUTED}$dl_rate_display${C_RESET}" "$dl_rate_color"
+        pxs_field "Max DL Rate" "$max_downrate ${C_MUTED}$max_downrate_display${C_RESET}" "$max_downrate_color"
+        pxs_field "Inc. + Threshold" "$lat_inc_thresh ${C_MUTED}ms${C_RESET}" "$lat_inc_color"
+        pxs_field "Dec. - Threshold" "$lat_dec_thresh ${C_MUTED}ms${C_RESET}" "$lat_dec_color"
+        pxs_field "Ref. + Wait" "$r_increase ${C_MUTED}second(s)${C_RESET}" "$lat_dec_color"
+        pxs_field "Ref. - Wait" "$r_decrease ${C_MUTED}second(s)${C_RESET}" "$lat_dec_color"
+        pxs_field "Adj. + Factor" "$adj_up${C_MUTED}%${C_RESET}" "$lat_dec_color"
+        pxs_field "Adj. - Factor" "$adj_down${C_MUTED}%${C_RESET}" "$lat_dec_color"
+        pxs_field "History Location" "$hist_loc" "$fhist_loc_color"
+    fi
+    return 0
+}
+# Snapshot output has a fixed 12-line footprint in live mode, even on error.
+pxs_autorate_unavailable() {
+    pxs_heading "QoS Autorate Runtime"
+    pxs_field "Runtime Status" "$1" "$C_YELLOW"
+    if [ "${2:-}" = live ]; then
+        printf '\n\n\n\n\n\n\n\n'
+    fi
+}
+pxs_autorate_state_snapshot() {
+    local state_file="${PXS_AUTORATE_STATE_FILE:-/tmp/qosmate-autorate-state}"
+    local snapshot status now rest
+    IFS=' ' read -r now rest </proc/uptime || return 1
+    if snapshot=$(LC_ALL=C awk -F= -v now="$now" -v start="${1:-}" -v max_age="$PXS_AUTORATE_STATE_MAX_AGE" '
+        BEGIN {
+            n=split("state_uptime ul_rate dl_rate achieved_ul achieved_dl latency baseline ul_load_pct dl_load_pct", key, " ")
+            for(i=1;i<=n;i++) wanted[key[i]]=1
+        }
+        $1 in wanted {
+            if(NF!=2 || $2 !~ /^[0-9]+$/ || length($2)>10 || $2 ~ /^0[0-9]/ || seen[$1]++) bad=1
+            v[$1]=$2+0
+        }
+        END {
+            if(bad) exit 1
+            for(i=1;i<=n;i++) if(!(key[i] in v)) exit 1
+            age=now-v["state_uptime"]
+            if(age>max_age || age < -1) exit 10
+            elapsed=(start == "" ? now : now-start)
+            printf "%.3f,%.0f", elapsed, v["state_uptime"]
+            for(i=2;i<=n;i++) printf ",%.0f", v[key[i]]
+            printf "\n"
+        }' "$state_file" 2>/dev/null); then
+        printf '%s\n' "$snapshot"
+    else
+        status=$?
+        [ "$status" -eq 10 ] && return 2
+        return 1
+    fi
+}
+pxs_autorate_runtime() {
+    local ul_rate dl_rate achieved_ul achieved_dl latency baseline ul_load_pct dl_load_pct state_uptime
+    local urate drate aurate adrate ms_color bms_color ul_load_color dl_load_color
+    local state_snapshot snapshot_elapsed snapshot_status
+    state_snapshot=$(pxs_autorate_state_snapshot)
+    snapshot_status=$?
+    if [ "$snapshot_status" -ne 0 ]; then
+        if [ "$snapshot_status" -eq 2 ]; then
+            pxs_autorate_unavailable "Unavailable (stale state)" "${1:-}"
+        else
+            pxs_autorate_unavailable "Unavailable (missing or incomplete state)" "${1:-}"
+        fi
+        return 0
+    fi
+    IFS=, read -r snapshot_elapsed state_uptime ul_rate dl_rate achieved_ul achieved_dl latency baseline ul_load_pct dl_load_pct <<EOF
+$state_snapshot
+EOF
+    latency=$(((latency + 5) / 10))
+    baseline=$(((baseline + 5) / 10))
+    if [ "$ul_rate" -ge 1000 ]; then
+        ul_rate=$((ul_rate / 1000))
+        urate=Mbps
+    else
+        urate=Kbps
+    fi
+    if [ "$dl_rate" -ge 1000 ]; then
+        dl_rate=$((dl_rate / 1000))
+        drate=Mbps
+    else
+        drate=Kbps
+    fi
+    if [ "$achieved_ul" -ge 1000 ]; then
+        achieved_ul=$((achieved_ul / 1000))
+        aurate=Mbps
+    else
+        aurate=Kbps
+    fi
+    if [ "$achieved_dl" -ge 1000 ]; then
+        achieved_dl=$((achieved_dl / 1000))
+        adrate=Mbps
+    else
+        adrate=Kbps
+    fi
+    if [ "$latency" -le 30 ]; then
+        ms_color=$C_GREEN
+    fi
+    if [ "$latency" -gt 30 ] && [ "$latency" -le 60 ]; then
+        ms_color=$C_YELLOW
+    fi
+    if [ "$latency" -gt 60 ]; then
+        ms_color=$C_RED
+    fi
+    if [ "$baseline" -le 30 ]; then
+        bms_color=$C_GREEN
+    fi
+    if [ "$baseline" -gt 30 ] && [ "$baseline" -le 60 ]; then
+        bms_color=$C_YELLOW
+    fi
+    if [ "$baseline" -gt 60 ]; then
+        bms_color=$C_RED
+    fi
+    if [ -n "$state_uptime" ]; then
+        state_uptime="${C_CYAN}$((state_uptime / 3600))${C_WHITE} hour(s)${C_CYAN} $((state_uptime % 3600 / 60))${C_WHITE} minute(s)${C_CYAN} $((state_uptime % 60))${C_WHITE} second(s)${C_RESET}"
+    fi
+    if [ "$ul_load_pct" -gt 30 ] && [ "$ul_load_pct" -lt 70 ]; then
+        ul_load_color="$C_YELLOW"
+    fi
+    if [ "$ul_load_pct" -le 30 ]; then
+        ul_load_color="$C_GREEN"
+    fi
+    if [ "$ul_load_pct" -ge 70 ]; then 
+        ul_load_color="$C_RED"
+    fi
+    if [ "$dl_load_pct" -gt 30 ] && [ "$dl_load_pct" -lt 70 ]; then
+        dl_load_color="$C_YELLOW"
+    fi
+    if [ "$dl_load_pct" -le 30 ]; then
+        dl_load_color="$C_GREEN"
+    fi
+    if [ "$dl_load_pct" -ge 70 ]; then 
+        dl_load_color="$C_RED"
+    fi
+    pxs_heading "QoS Autorate Runtime"
+    pxs_field "Upload Rate" "$ul_rate ${C_MUTED}$urate${C_RESET}" "$C_GREEN"
+    pxs_field "Download Rate" "$dl_rate ${C_MUTED}$drate${C_RESET}" "$C_GREEN"
+    pxs_field "Achieved Upload" "$achieved_ul ${C_MUTED}$aurate${C_RESET}" "$C_GREEN"
+    pxs_field "Achieved Download" "$achieved_dl ${C_MUTED}$adrate${C_RESET}" "$C_GREEN"
+    pxs_field "Baseline Latency" "$baseline ${C_MUTED}ms${C_RESET}" "$bms_color"
+    pxs_field "Current Latency" "$latency ${C_MUTED}ms${C_RESET}" "$ms_color"
+    pxs_field "Upload Load" "$ul_load_pct${C_MUTED}%${C_RESET}" "$ul_load_color"
+    pxs_field "Download Load" "$dl_load_pct${C_MUTED}%${C_RESET}" "$dl_load_color"
+    pxs_field "State Uptime" "$state_uptime" "$C_WHITE"
+}
+# Collect read-only, time-stamped observations of the daemon's state during
+# each phase. This is independent of the terminal renderer and the UCI loop
+# interval: repeated observations may refer to the same daemon update.
+pxs_autorate_sample() {
+    local state_snapshot snapshot_status elapsed state_uptime ul_rate dl_rate achieved_ul achieved_dl latency baseline ul_load_pct dl_load_pct
+    state_snapshot=$(pxs_autorate_state_snapshot "${PXS_AUTORATE_PHASE_START:-}")
+    snapshot_status=$?
+    [ "$snapshot_status" -eq 0 ] || return 1
+    IFS=, read -r elapsed state_uptime ul_rate dl_rate achieved_ul achieved_dl latency baseline ul_load_pct dl_load_pct <<EOF
+$state_snapshot
+EOF
+    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
+        "$elapsed" "$state_uptime" "$ul_rate" "$dl_rate" "$achieved_ul" "$achieved_dl" \
+        "$latency" "$baseline" "$ul_load_pct" "$dl_load_pct" "$((latency - baseline))"
+}
+pxs_autorate_collect() {
+    local sleep_pid=''
+    trap '
+        if [ -n "$sleep_pid" ]; then
+            kill "$sleep_pid" 2>/dev/null || :
+            wait "$sleep_pid" 2>/dev/null || :
+        fi
+        exit 0
+    ' TERM HUP INT
+    while :; do
+        sleep "$PXS_AUTORATE_SAMPLE_INTERVAL" &
+        sleep_pid=$!
+        wait "$sleep_pid" 2>/dev/null || :
+        sleep_pid=''
+        pxs_autorate_sample || :
+    done
+}
+pxs_autorate_stop() {
+    [ -n "$PXS_AUTORATE_PID" ] || return 0
+    kill -TERM "$PXS_AUTORATE_PID" 2>/dev/null || :
+    wait "$PXS_AUTORATE_PID" 2>/dev/null || :
+    PXS_AUTORATE_PID=''
+}
+pxs_autorate_discard() {
+    pxs_autorate_stop
+    [ -z "$PXS_AUTORATE_FILE" ] || rm -f "$PXS_AUTORATE_FILE"
+    PXS_AUTORATE_FILE=''
+    PXS_AUTORATE_STATS=''
+}
+pxs_autorate_begin() {
+    pxs_autorate_discard
+    [ "$PXS_AUTORATE_ENABLED" = 1 ] || return 0
+    PXS_AUTORATE_FILE=$(mktemp /tmp/pxs-autorate.XXXXXX) || {
+        pxs_warning 'Cannot create autorate observation file'
+        return 0
+    }
+    PXS_AUTORATE_SAMPLE_INTERVAL=1
+    if sleep 0.0 2>/dev/null; then PXS_AUTORATE_SAMPLE_INTERVAL=0.5; fi
+    local rest
+    IFS=' ' read -r PXS_AUTORATE_PHASE_START rest </proc/uptime || return 0
+    # Capture one initial observation even for short phases; no final poll
+    # after the traffic worker completes.
+    pxs_autorate_sample >>"$PXS_AUTORATE_FILE" || :
+    pxs_autorate_collect >>"$PXS_AUTORATE_FILE" &
+    PXS_AUTORATE_PID=$!
+}
+# Raw rows: elapsed seconds, daemon snapshot uptime, four rates in kbps,
+# latency and baseline in tenths of ms, two load percentages, signed delta.
+# Sort externally for bounded sorting overhead. Percentiles use the same
+# nearest-rank definition as the ping reports; median averages the middle pair.
+pxs_autorate_statistics() {
+    [ -n "$PXS_AUTORATE_FILE" ] && [ -s "$PXS_AUTORATE_FILE" ] || return 0
+    LC_ALL=C awk -F, 'NF==11 {
+        for(i=3;i<=11;i++) {
+            scale=(i<=6 ? 1000 : (i<=8 || i==11 ? 10 : 1))
+            printf "%d %.3f\n", i, $i/scale
+        }
+    }' "$PXS_AUTORATE_FILE" | LC_ALL=C sort -k1,1n -k2,2n | LC_ALL=C awk '
+        function ceil(x) {return x==int(x)?x:int(x)+1}
+        function emit(   med,i) {
+            if(!n) return
+            med=n%2 ? a[(n+1)/2] : (a[n/2]+a[n/2+1])/2
+            printf "%s %d %.3f %.3f %.3f %.3f %.3f %.3f\n", name[group],n,a[1],a[ceil(n*.1)],med,sum/n,a[ceil(n*.9)],a[n]
+            for(i=1;i<=n;i++) delete a[i]
+            n=0;sum=0
+        }
+        BEGIN {
+            split("shaping_ul_mbps shaping_dl_mbps achieved_ul_mbps achieved_dl_mbps latency_ms baseline_ms ul_load_pct dl_load_pct latency_delta_ms", names, " ")
+            for(i=1;i<=9;i++) name[i+2]=names[i]
+        }
+        {
+            if(group!=$1) {emit();group=$1}
+            a[++n]=$2+0;sum+=$2
+        }
+        END {emit()}'
+}
+pxs_summarize_autorate() {
+    [ "$PXS_AUTORATE_ENABLED" = 1 ] || return 0
+    pxs_heading "QoS Autorate Results"
+    PXS_AUTORATE_STATS=$(pxs_autorate_statistics) || PXS_AUTORATE_STATS=''
+    if [ -z "$PXS_AUTORATE_STATS" ]; then
+        pxs_warning 'No valid autorate observations collected'
+        return 0
+    fi
+    printf '%s\n' "$PXS_AUTORATE_STATS" | LC_ALL=C awk -v interval="$PXS_AUTORATE_SAMPLE_INTERVAL" -v color="$C_CYAN" -v reset="$C_RESET" -v muted="$C_MUTED" '
+        BEGIN {
+            label["shaping_ul_mbps"]="UL shaping (Mbps)"
+            label["shaping_dl_mbps"]="DL shaping (Mbps)"
+            label["achieved_ul_mbps"]="UL achieved (Mbps)"
+            label["achieved_dl_mbps"]="DL achieved (Mbps)"
+            label["latency_ms"]="Latency (ms)"
+            label["baseline_ms"]="Baseline (ms)"
+            label["ul_load_pct"]="UL load (%)"
+            label["dl_load_pct"]="DL load (%)"
+            label["latency_delta_ms"]="Latency delta (ms)"
+        }
+        NR==1 {
+            printf "  %d observations | %ss polling interval\n", $2,interval
+            printf "%s  %-20s %8s %8s %8s %8s %8s %8s%s\n",muted,"Metric","Min","P10","Median","Avg","P90","Max",reset
+        }
+        {printf "  %s%-20s%s %8.2f %8.2f %8.2f %8.2f %s%8.2f%s %8.2f\n",muted,label[$1],reset,$3,$4,$5,$6,color,$7,reset,$8}'
+}
+# Additive performance JSON only: do not change existing CSV/JSONL schemas.
+pxs_export_autorate() {
+    printf '{"sample_interval_seconds":%s,"observation_count":' "$PXS_AUTORATE_SAMPLE_INTERVAL"
+    printf '%s\n' "$PXS_AUTORATE_STATS" | LC_ALL=C awk 'NR==1 {printf "%d", $2+0}'
+    printf ',"summary":{'
+    printf '%s\n' "$PXS_AUTORATE_STATS" | LC_ALL=C awk '
+        NF==8 {
+            printf "%s\"%s\":{\"min\":%s,\"p10\":%s,\"median\":%s,\"avg\":%s,\"p90\":%s,\"max\":%s}", sep,$1,$3,$4,$5,$6,$7,$8
+            sep=","
+        }'
+    printf '},"sample_columns":["elapsed_seconds","state_uptime_seconds","shaping_ul_mbps","shaping_dl_mbps","achieved_ul_mbps","achieved_dl_mbps","latency_ms","baseline_ms","ul_load_pct","dl_load_pct","latency_delta_ms"],"samples":['
+    if [ -n "$PXS_AUTORATE_FILE" ] && [ -s "$PXS_AUTORATE_FILE" ]; then
+        LC_ALL=C awk -F, 'NF==11 {
+            printf "%s[%.3f,%.0f",sep,$1,$2
+            for(i=3;i<=11;i++) {
+                scale=(i<=6 ? 1000 : (i<=8 || i==11 ? 10 : 1))
+                printf ",%.3f",$i/scale
+            }
+            printf "]";sep=","
+        }' "$PXS_AUTORATE_FILE" || return 1
+    fi
+    printf ']}'
+}
+pxs_test_overview() {
+    local mode='Idle latency only' latency='No' t_idle t_idle_color server
+    case "$TESTSPEED" in
+        0) mode='Idle Latency Only' ;;
+        1) mode='Sequential' ;;
+        2) mode='Concurrent' ;;
+    esac
+    [ "$TESTIDLE" = 1 ] && latency='Yes'
+    pxs_heading 'Test Configuration'
+    if [ "${2:-}" != banner ]; then
+        pxs_field 'Version' "$PXS_SPEEDTEST_VERSION" "$C_GREEN"
+    fi
+    if [ "$TESTIDLE" = 1 ] && [ "$latency" = "Yes" ]; then
+        case "$TESTIDLE" in
+            0) t_idle=Disabled; t_idle_color="$C_RED";;
+            1) t_idle=Enabled; t_idle_color="$C_GREEN";;
+        esac
+        pxs_field 'Idle Latency Test' "$t_idle" "$t_idle_color"
+        pxs_field 'Idle Duration' "${IDLEDUR} second(s)"
+    else
+        pxs_field 'Idle Latency Test' 'Disabled' "$C_RED"
+    fi
+    if [ "$mode" = "Concurrent" ] && [ "$latency" = "Yes" ]; then
+        mode='Idle Latency & Concurrent'
+    elif [ "$mode" = "Concurrent" ] && [ "$latency" = "No" ]; then
+        mode='Concurrent'
+    elif [ "$mode" = "Idle Latency Only" ] && [ "$latency" = "Yes" ]; then
+        mode='Idle Latency Only'
+    elif [ "$mode" = "Sequential" ] && [ "$latency" = "Yes" ]; then
+        mode='Idle Latency & Sequential'
+    elif [ "$mode" = "Sequential" ] && [ "$latency" = "No" ]; then
+        mode='Sequential'
+    fi
+    pxs_field 'Mode' "$mode" "$C_PURPLE"
+    pxs_field 'Protocol' "IPv${TESTPROTO#-}" "$C_PURPLE"
+    if [ "$IDLEONLY" = 0 ]; then
+        pxs_field 'Backend' "$TEST_BACKEND" "$C_PURPLE"
+        if [ "${1:-}" = resolved ]; then
+            if [ -n "$EFFECTIVE_HOST" ]; then
+                pxs_field 'Selected Server' "$EFFECTIVE_HOST" "$C_PURPLE"
+            elif [ -n "$PXS_LAST_ENDPOINT" ]; then
+                pxs_field 'Last Attempt' "$PXS_LAST_ENDPOINT" "$C_ORANGE"
+            else
+                pxs_field 'Configured Server' "$CONFIGURED_HOST" "$C_PURPLE"
+            fi
+            pxs_field 'Configured Port' "$CONFIGURED_PORT"
+            pxs_field 'Effective Port' "${EFFECTIVE_PORT:-Not established}" \
+                "$([ -n "${EFFECTIVE_PORT:-}" ] && printf '%s' "$C_GREEN" || printf '%s' "$C_ORANGE")"
+        else
+            server="${CONFIGURED_HOST:-$TESTHOST}"
+            [ -n "$server" ] && pxs_field 'Server' "$server" "$C_PURPLE"
+            pxs_field 'Configured Port' "${CONFIGURED_PORT:-$IPERF_PORT}"
+        fi
+        case "$IPERF_FALLBACK_ENABLED" in
+            0) port_fallback='Disabled'; p_fallback_color="$C_RED";;
+            1) port_fallback="Enabled"; p_fallback_color="$C_GREEN";;
+        esac
+        pxs_field 'Port fallback' "$port_fallback" "$p_fallback_color"
+        pxs_field 'Fallback Range' "$IPERF_FALLBACK_RANGE" "$C_CYAN"
+        if [ "$IPERF_FALLBACK_ENABLED" = 1 ] && [ "$IPERF_FALLBACK_HOSTS_ENABLED" = 1 ]; then
+            pxs_field 'Host fallback' 'Enabled' "$C_GREEN"
+            pxs_field 'Fallback Hosts' "${IPERF_FALLBACK_HOSTS:-none}" "$C_CYAN"
+        else
+            pxs_field 'Host fallback' 'Disabled' "$C_RED"
+        fi
+        [ -n "$SPEEDDUR" ] && pxs_field 'Test Duration' "${SPEEDDUR}${C_MUTED} second(s)${C_RESET}"
+        [ -n "$MAXSTREAMS" ] && pxs_field 'Test Streams' "$MAXSTREAMS${C_MUTED} per direction${C_RESET}"
+    fi
+    [ -n "$PINGHOST1" ] && pxs_field 'Ping Target 1' "$PINGHOST1" "$C_CYAN"
+    [ -n "$PINGHOST2" ] && pxs_field 'Ping Target 2' "$PINGHOST2" "$C_CYAN"
+    [ -n "$PINGHOST3" ] && pxs_field 'Ping Target 3' "$PINGHOST3" "$C_CYAN"
+    if [ "$SHOW_PROGRESS" = 1 ] && [ "$CRON_MODE" = 0 ]; then
+        pxs_field 'Progress bar' 'Enabled' "$C_GREEN"
+    else
+        pxs_field 'Progress bar' 'Disabled' "$C_RED"
+    fi
+    pxs_field 'Date / Time' "${PXS_REPORT_TIME:-$(date '+%m/%d/%y - %I:%M:%S %p')}" "$C_MUTED"
+}
+pxs_export_overview() {
+    [ "$PXS_EXPORT" = 1 ] || return 0
+    local p_export p_export_color p_perf_export p_perf_color
+    local p_csv_export p_csv_color p_jsonl_export p_jsonl_color
+    case "$PXS_EXPORT" in
+        1) p_export=Enabled; p_export_color="$C_GREEN";;
+        0) p_export=Disabled; p_export_color="$C_RED";;
+    esac
+    case "$PXS_EXPORT_PERFORMANCE" in
+        1) p_perf_export=Enabled; p_perf_color="$C_GREEN";;
+        0) p_perf_export=Disabled; p_perf_color="$C_RED";;
+    esac
+    case "$PXS_EXPORT_CSV" in
+        1) p_csv_export=Enabled; p_csv_color="$C_GREEN";;
+        0) p_csv_export=Disabled; p_csv_color="$C_RED";;
+    esac
+    case "$PXS_EXPORT_JSONL" in
+        1) p_jsonl_export=Enabled; p_jsonl_color="$C_GREEN";;
+        0) p_jsonl_export=Disabled; p_jsonl_color="$C_RED";;
+    esac
+    pxs_heading 'Export Configuration'
+    pxs_field 'Exporting' "$p_export" "$p_export_color"
+    pxs_field 'Perf. Exporting' "$p_perf_export" "$p_perf_color"
+    pxs_field 'Export CSV' "$p_csv_export" "$p_csv_color"
+    pxs_field 'Export JSONL' "$p_jsonl_export" "$p_jsonl_color"
+    pxs_field 'Export Location' "$PXS_RESULTS_DIR" "$C_WHITE"
+}
+#pxs_heading 'pXs-Net | Network Diagnostics'
+# ---- Structured result export (CSV + JSONL, no third-party dependencies) ----
+# Written under uhttpd's /www tree so the dashboard can read the history.
+
+PXS_RESULTS_DIR="${PXS_RESULTS_DIR:-/www/speed-results/data}"
+PXS_EXPORT="${PXS_EXPORT:-0}"
+PXS_EXPORT_CSV=1
+PXS_EXPORT_JSONL=1
+PXS_EXPORT_PERFORMANCE=1
+PXS_EXPORT_PERFORMANCE_MODE=0644
+PXS_QOS_STATE='unknown'
+PXS_QOS_MODE='unknown'
+PXS_QDISC='unknown'
+PXS_RUN_ID=''
+PXS_REPORT_TIME=''
+PXS_RUN_START=''
+PXS_REPORT_FILE=''
+PXS_LOADED_REPORT=''
+CONFIGURED_HOST=''
+CONFIGURED_PORT=''
+EFFECTIVE_HOST=''
+EFFECTIVE_PORT=''
+PXS_LAST_ENDPOINT=''
+PXS_LAST_FAILURE=''
+PXS_EXPORT_STATUS=''
+# Successful phases are staged until the entire invocation has succeeded.
+# A busy endpoint, interrupted run, or failed sequential phase leaves history unchanged.
+PXS_RUN_STAGE_DIR=''
+PXS_EXPORT_HEADER='run_id,epoch,local_time,qos_state,qos_mode,qdisc,phase,server,primary_host,secondary_host,tertiary_host,streams,seconds,download_mbps,upload_mbps,p1_min_ms,p1_median_ms,p1_avg_ms,p1_p90_ms,p1_max_ms,p1_loss_pct,p1_rtt_change_ms,p1_samples,p2_min_ms,p2_median_ms,p2_avg_ms,p2_p90_ms,p2_max_ms,p2_loss_pct,p2_rtt_change_ms,p2_samples,p3_min_ms,p3_median_ms,p3_avg_ms,p3_p90_ms,p3_max_ms,p3_loss_pct,p3_rtt_change_ms,p3_samples,status,autorate_state'
+pxs_export_safe() {
+    # Keep labels and filename components within the original ASCII allow-list.
+    printf '%s' "$1" | tr -cd 'a-zA-Z0-9_.:+-'
+}
+pxs_export_host_safe() {
+    # Preserve the zone delimiter in validated hosts without expanding the
+    # allow-list for labels or filenames. No CSV or JSON delimiters are allowed.
+    printf '%s' "$1" | LC_ALL=C tr -cd 'a-zA-Z0-9_.:%+-'
+}
+pxs_ping_export_stats() {
+    # Eight CSV cells: min,median,mean,p90,max,loss,mean absolute
+    # consecutive RTT change,sample count. RTT change is NOT IPDV jitter.
+    # Missing packet summaries produce an empty loss field (JSON null).
+    awk '
+    function ceil(x) {return x==int(x) ? x : int(x)+1}
+    function abs(x) {return x<0 ? -x : x}
+    /time[=<][0-9.]+[[:space:]]*ms/ {
+        line=$0
+        sub(/^.*time[=<]/,"",line)
+        sub(/[[:space:]]*ms.*$/, "",line)
+        if(line ~ /^[0-9.]+$/) {
+            val=line+0
+            if(n>0) change+=abs(val-last)
+            last=val
+            a[++n]=val; sum+=val
+        }
+    }
+    /packets transmitted/ {
+        tx=($1 ~ /^[0-9]+$/) ? $1+0 : 0
+        rx=""
+        for(i=2;i<=NF;i++) {
+            if($i=="received,") {
+                r=(i>2 && $(i-1)=="packets") ? $(i-2) : $(i-1)
+                if(r ~ /^[0-9]+$/) rx=r+0
+            }
+        }
+    }
+    END {
+        loss=""
+        if(tx>0 && rx!="" && rx<=tx)
+            loss=sprintf("%.2f", (tx-rx)*100/tx)
+        if(n==0) {printf ",,,,,%s,,0", loss; exit}
+        for(i=2;i<=n;i++) {
+            v=a[i]
+            j=i-1
+            while(j>0 && a[j]>v) {
+                a[j+1]=a[j]
+                j--
+            }
+            a[j+1]=v
+        }
+        med=(n%2) ? a[(n+1)/2] : (a[n/2]+a[n/2+1])/2
+        p90=a[ceil(n*.9)]
+        delta=n>1 ? change/(n-1) : 0
+        printf "%.3f,%.3f,%.3f,%.3f,%.3f,%s,%.3f,%d",a[1],med,sum/n,p90,a[n],loss,delta,n
+    }' "$1"
+}
+
+# Ensure old two-host and new three-host history records share one schema.
+# Preserve failures and measurements; write a dated backup before any migration.
+pxs_ensure_csv_schema() {
+    local csvfile="$1" header tmp backup
+    if [ ! -s "$csvfile" ]; then
+        printf '%s\n' "$PXS_EXPORT_HEADER" > "$csvfile" || return 1
+        return 0
+    fi
+
+    # Header names are authoritative for same-width records. Older runs may
+    # have been appended with a different schema, so their width also matters.
+    header=$(head -n 1 "$csvfile" | tr -d '\r') || return 1
+    # Strip optional UTF-8 BOM without depending on GNU sed or xxd.
+    local bom
+    bom=$(printf '\357\273\277')
+    case "$header" in
+        "$bom"*) header=${header#"$bom"} ;;
+    esac
+    if [ "$header" = "$PXS_EXPORT_HEADER" ] \
+        && awk -F, 'NR > 1 && NF != 41 { exit 1 }' "$csvfile"; then
+        return 0
+    fi
+
+    tmp=$(mktemp "$PXS_RESULTS_DIR/.history-csv.XXXXXX") || return 1
+    if ! awk -F, -v new_header="$PXS_EXPORT_HEADER" -v bom="$bom" '
+        BEGIN {
+            nnew=split(new_header, target, ",")
+            for (i=1; i<=nnew; i++) wanted[target[i]]=i
+            # The original exporter had precisely these columns.
+            previous_header=new_header
+            sub(/,autorate_state$/, "", previous_header)
+            nprevious=split(previous_header, previous, ",")
+            old_header=previous_header
+            sub(/,tertiary_host/, "", old_header)
+            gsub(/,p3_[a-z0-9_]+/, "", old_header)
+            nold=split(old_header, old, ",")
+        }
+        NR==1 {
+            for (i=1; i<=NF; i++) {
+                col=$i
+                gsub(/\r/, "", col)
+                if (i==1 && substr(col,1,length(bom))==bom)
+                    col=substr(col,length(bom)+1)
+                if (!(col in wanted) || (col in seen)) {
+                    printf "Unknown/duplicate CSV header field: %s\n", col > "/dev/stderr"
+                    exit 2
+                }
+                seen[col]=1
+                source[i]=col
+            }
+            count=NF
+            if (!("run_id" in seen) || !("epoch" in seen) ||
+                !("phase" in seen) || !("status" in seen)) {
+                print "CSV header missing required identifiers/status" > "/dev/stderr"
+                exit 2
+            }
+            print new_header
+            next
+        }
+        /^[[:space:]]*$/ { next }
+        {
+            # A row matching the file header is mapped by the actual field names.
+            # If it has a different width, accept only the two known exporter layouts.
+            if (NF==count) {
+                for(i=1;i<=NF;i++) vals[source[i]]=$i
+            } else if (NF==nnew) {
+                for(i=1;i<=NF;i++) vals[target[i]]=$i
+            } else if (NF==nprevious) {
+                for(i=1;i<=NF;i++) vals[previous[i]]=$i
+            } else if (NF==nold) {
+                for(i=1;i<=NF;i++) vals[old[i]]=$i
+            } else {
+                printf "Unknown CSV row width %d at line %d\n", NF, NR > "/dev/stderr"
+                exit 2
+            }
+            out=""
+            for (i=1;i<=nnew;i++) {
+                v=(target[i] in vals) ? vals[target[i]] : ""
+                if(target[i]=="autorate_state" && v=="") v="unknown"
+                sub(/\r$/, "", v)
+                out=out (i==1 ? "" : ",") v
+            }
+            print out
+            delete vals
+        }
+    ' "$csvfile" > "$tmp"; then
+        rm -f "$tmp"
+        pxs_error "CSV migration rejected an unknown schema; history unchanged."
+        pxs_warning "Actual CSV header: $header"
+        return 1
+    fi
+
+    backup="$csvfile.pre-autorate.$(date +%Y%m%d-%H%M%S).bak"
+    if ! cp -p "$csvfile" "$backup"; then
+        rm -f "$tmp"
+        pxs_error "CSV migration backup failed; original history unchanged."
+        return 1
+    fi
+    chmod 644 "$tmp" || {
+        rm -f "$tmp"
+        return 1
+    }
+    if ! mv -f "$tmp" "$csvfile"; then
+        rm -f "$tmp"
+        pxs_error "CSV migration could not replace history; backup retained."
+        return 1
+    fi
+    pxs_success "Migrated CSV history to Autorate-aware format (backup: $backup)"
+    return 0
+}
+# Stage all phases per invocation; nothing reaches the published history
+# until the complete speedtest (including sequential/idle phases) succeeds.
+# Require a completed positive throughput measurement for publication.
+pxs_valid_speed() {
+    # Formatting comes from the backend adapter as a decimal Mbps reading.
+    # Reject zero, negative, malformed and incomplete values.
+    awk -v rate="$1" 'BEGIN {
+        if (rate ~ /^[0-9]+([.][0-9]+)?$/ && rate + 0 > 0) exit 0
+        exit 1
+    }'
+}
+# Configurable, bounded port fallback. Leaseweb NYC publishes ports 5201-5210.
+# The explicitly selected port is always tried first, then other candidates.
+pxs_iperf_validate_port_settings() {
+    local first last range="${IPERF_FALLBACK_RANGE:-}"
+    case "${IPERF_FALLBACK_ENABLED:-}" in 0 | 1) : ;; *)
+        pxs_error 'IPERF_FALLBACK_ENABLED must be 0 or 1'
+        return 2
+        ;;
+    esac
+    case "$range" in *-*) : ;; *)
+        pxs_error 'iperf3 fallback range must be FIRST-LAST'
+        return 2
+        ;;
+    esac
+    first=${range%-*}
+    last=${range#*-}
+    if ! is_number "$first" || ! is_number "$last" || ! is_number "$IPERF_PORT"; then
+        pxs_error 'iperf3 ports and range must be numeric'
+        return 2
+    fi
+    if [ "${#first}" -gt 5 ] || [ "${#last}" -gt 5 ] || [ "${#IPERF_PORT}" -gt 5 ]; then
+        pxs_error 'iperf3 ports must be between 1 and 65535'
+        return 2
+    fi
+    # Ban leading zeros before shell arithmetic (BusyBox ash treats them as octal).
+    case "$first:$last:$IPERF_PORT" in *:0[0-9]* | 0[0-9]* | *:0[0-9]*:*)
+        pxs_error 'iperf3 ports cannot have leading zeros'
+        return 2
+        ;;
+    esac
+    [ "$first" -ge 1 ] && [ "$last" -le 65535 ] \
+        && [ "$IPERF_PORT" -ge 1 ] && [ "$IPERF_PORT" -le 65535 ] \
+        && [ "$first" -le "$last" ] \
+        && [ "$((last - first))" -le 15 ] || {
+        pxs_error 'iperf3 port range must contain 1-16 valid TCP ports'
+        return 2
+    }
+}
+# Provider ranges for alternate hosts. Preserve the primary host's explicit
+# port/range settings; unknown alternatives inherit that validated range.
+pxs_iperf_host_port_range() {
+    case "$1" in
+        speedtest.nyc1.us.leaseweb.net) printf '%s\n' '5201-5210' ;;
+        nyc.speedtest.clouvider.net|ash.speedtest.clouvider.net) printf '%s\n' '5200-5209' ;;
+        spd-uswb.hostkey.com) printf '%s\n' '5201-5209' ;;
+        speedtest.nocix.net) printf '%s\n' '5201-5205' ;;
+        *) printf '%s\n' "$IPERF_FALLBACK_RANGE" ;;
+    esac
+}
+# Normalize DNS names and IPv6 address casing, but preserve IPv6 zone IDs.
+pxs_iperf_host_key() {
+    local address
+    case "$1" in
+        *:*%*)
+            address=$(printf '%s' "${1%%%*}" | LC_ALL=C tr 'A-F' 'a-f') || return 1
+            printf '%s%%%s\n' "$address" "${1#*%}"
+            ;;
+        *) printf '%s\n' "$1" | LC_ALL=C tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz' ;;
+    esac
+}
+pxs_iperf_candidate_hosts() {
+    local host key seen
+    printf '%s\n' "$TESTHOST"
+    [ "$IPERF_FALLBACK_ENABLED" = 1 ] && [ "$IPERF_FALLBACK_HOSTS_ENABLED" = 1 ] || return 0
+    key=$(pxs_iperf_host_key "$TESTHOST") || return 1
+    seen=" $key "
+    for host in $IPERF_FALLBACK_HOSTS; do
+        key=$(pxs_iperf_host_key "$host") || return 1
+        case "$seen" in *" $key "*) continue ;; esac
+        case "$host" in
+            *:*) printf '%s\n' "$host" ;;
+            *) printf '%s\n' "$key" ;;
+        esac
+        seen="$seen$key "
+    done
+}
+# Build a bounded ordered endpoint plan in a subshell, so selecting ports
+# for an alternate cannot mutate the original host's configured settings.
+pxs_iperf_candidate_endpoints() (
+    primary="$TESTHOST"
+    preferred="$IPERF_PORT"
+    primary_range="$IPERF_FALLBACK_RANGE"
+    hosts=$(pxs_iperf_candidate_hosts) || exit 1
+    for host in $hosts; do
+        TESTHOST="$host"
+        IPERF_PORT="$preferred"
+        IPERF_FALLBACK_RANGE="$primary_range"
+        if [ "$host" != "$primary" ]; then
+            IPERF_FALLBACK_RANGE=$(pxs_iperf_host_port_range "$host") || exit 1
+            first=${IPERF_FALLBACK_RANGE%-*}
+            last=${IPERF_FALLBACK_RANGE#*-}
+            if [ "$preferred" -lt "$first" ] || [ "$preferred" -gt "$last" ]; then
+                IPERF_PORT="$first"
+            fi
+        fi
+        ports=$(pxs_iperf_candidate_ports) || exit 1
+        for port in $ports; do
+            printf '%s|%s\n' "$host" "$port"
+        done
+    done
+)
+pxs_iperf_candidate_ports() {
+    local first last p
+    printf '%s\n' "$IPERF_PORT"
+    [ "$IPERF_FALLBACK_ENABLED" = 1 ] || return 0
+    first=${IPERF_FALLBACK_RANGE%-*}
+    last=${IPERF_FALLBACK_RANGE#*-}
+    if [ "$IPERF_PORT" -ge "$first" ] && [ "$IPERF_PORT" -le "$last" ]; then
+        p=$((IPERF_PORT + 1))
+        while [ "$p" -le "$last" ]; do
+            printf '%s\n' "$p"
+            p=$((p + 1))
+        done
+        p=$first
+        while [ "$p" -lt "$IPERF_PORT" ]; do
+            printf '%s\n' "$p"
+            p=$((p + 1))
+        done
+    else
+        p=$first
+        while [ "$p" -le "$last" ]; do
+            printf '%s\n' "$p"
+            p=$((p + 1))
+        done
+    fi
+}
+pxs_iperf_is_retryable() {
+    # ECONNREFUSED is retryable only as IECONNECT, not IERECVMESSAGE.
+    local stderr_file="$1" json_file="$2" message=''
+    local terminal_error='name or service not known|temporary failure in name resolution|could not resolve|failed to resolve|no address associated with hostname|nodename nor servname provided|unknown host|network is unreachable|no route to host|unable to receive control message|connection (reset|closed)|socket (has closed unexpectedly|not connected)'
+    local connect_refused='unable to connect to server( - server may have stopped running or use a different port, firewall issue, etc\.)?: connection refused'
+    local access_denied='(the )?server is busy running a test(\. try again later)?\.?'
+    if [ -f "$stderr_file" ]; then
+        message=$(cat "$stderr_file")
+    fi
+    if [ -f "$json_file" ]; then
+        message="$message
+        $(jq -r '.error // empty' "$json_file" 2> /dev/null || :)"
+    fi
+    # Terminal errors take precedence over retryable errors in either stream.
+    if grep -Eiq "$terminal_error" << EOF; then
+$message
+EOF
+        return 1
+    fi
+
+    grep -Eiq "^[[:blank:]]*(iperf3: error - )?($connect_refused|$access_denied)[[:space:]]*$" << EOF
+$message
+EOF
+}
+# Leave the optional initial idle phase alone between failed throughput ports.
+# Failed or partly successful download/upload/concurrent phases are never reused.
+pxs_reset_loaded_stage() {
+    [ "$PXS_EXPORT" = 1 ] || return 0
+    local stage="${PXS_RUN_STAGE_DIR:-}" name file tmp safe_run
+    [ -n "$stage" ] && [ -d "$stage" ] || return 1
+    for name in history.jsonl companion.jsonl; do
+        file="$stage/$name"
+        [ -f "$file" ] || continue
+        tmp="$file.retry.$$"
+        jq -c 'select(.phase == "idle")' "$file" > "$tmp" || {
+            rm -f "$tmp"
+            return 1
+        }
+        mv -f "$tmp" "$file" || return 1
+    done
+    file="$stage/history.csv"
+    if [ -f "$file" ]; then
+        tmp="$file.retry.$$"
+        awk -F, 'NR == 1 || $7 == "idle"' "$file" > "$tmp" || {
+            rm -f "$tmp"
+            return 1
+        }
+        mv -f "$tmp" "$file" || return 1
+    fi
+    safe_run=$(pxs_export_safe "$PXS_RUN_ID")
+    for name in concurrent download upload; do
+        rm -f "$stage/performance/$safe_run-$name.json" || return 1
+    done
+    return 0
+}
+pxs_run_iperf_with_fallback() {
+    local endpoints total attempt=0 candidate previous_host=''
+    endpoints=$(pxs_iperf_candidate_endpoints) || return 1
+    total=$(printf '%s\n' "$endpoints" | awk 'NF {n++} END {print n+0}')
+    for candidate in $endpoints; do
+        attempt=$((attempt + 1))
+        TESTHOST=${candidate%|*}
+        IPERF_PORT=${candidate#*|}
+        if [ -n "$previous_host" ] && [ "$previous_host" != "$TESTHOST" ]; then
+            pxs_warning "All eligible ports on $previous_host unavailable; trying $TESTHOST"
+            p_log "Host fallback: $previous_host -> $TESTHOST"
+        fi
+        previous_host="$TESTHOST"
+        backend_failed=0
+        PXS_LAST_FAILURE=''
+        IPERF_RETRYABLE=0
+        PXS_SUMMARY_ROWS=''
+        PXS_SUMMARY_DL=''
+        PXS_SUMMARY_UL=''
+        : > "$PXS_LOADED_REPORT" || {
+            backend_failed=1
+            PXS_LAST_FAILURE='Cannot reset loaded report'
+            pxs_error "$PXS_LAST_FAILURE"
+            return 1
+        }
+        PXS_LAST_ENDPOINT="$TESTHOST:$IPERF_PORT"
+        p_log "iperf3 attempt $attempt/$total on $TESTHOST:$IPERF_PORT"
+        if [ "$attempt" -eq 1 ]; then
+            pxs_note "Connecting to $TESTHOST on port $IPERF_PORT..."
+        elif [ "$TESTHOST" = "$CONFIGURED_HOST" ]; then
+            pxs_note "Trying fallback port $IPERF_PORT..."
+        else
+            pxs_note "Trying fallback endpoint $TESTHOST:$IPERF_PORT..."
+        fi
+        if [ "$TESTSPEED" -eq 1 ]; then
+            measure_direction Download
+            if [ "$backend_failed" -eq 0 ]; then
+                measure_direction Upload
+            else
+                pxs_warning 'Skipping upload on this port after failed download'
+            fi
+        else
+            measure_direction Bidirectional
+        fi
+        if [ "$backend_failed" -eq 0 ]; then
+            EFFECTIVE_HOST=$TESTHOST
+            EFFECTIVE_PORT=$IPERF_PORT
+            pxs_publish_staged_run || {
+                backend_failed=1
+                PXS_LAST_FAILURE='Result publication failed'
+                return 1
+            }
+            p_log "iperf3 test succeeded on $EFFECTIVE_HOST:$EFFECTIVE_PORT"
+            return 0
+        fi
+        if [ "$IPERF_RETRYABLE" -ne 1 ]; then
+            pxs_error "Port $IPERF_PORT failed: ${PXS_LAST_FAILURE:-iperf3 returned an invalid result}; fallback stopped."
+            return 1
+        fi
+        if [ "$attempt" -ge "$total" ]; then
+            pxs_error "No usable iperf3 endpoint after $attempt attempts"
+            return 1
+        fi
+        pxs_warning "Port $IPERF_PORT unavailable: ${PXS_LAST_FAILURE:-connection failed}"
+        p_log "Retrying after unavailable port $IPERF_PORT on $TESTHOST"
+        pxs_reset_loaded_stage || {
+            PXS_LAST_FAILURE='Failed to clear staged throughput'
+            pxs_error 'Failed to clear staged throughput; fallback aborted'
+            return 1
+        }
+    done
+    backend_failed=1
+    return 1
+}
+pxs_stage_run() {
+    [ "$PXS_EXPORT" = 1 ] || return 0
+    PXS_RUN_STAGE_DIR=$(mktemp -d /tmp/pxs-speedtest-stage.XXXXXX) || {
+        pxs_error 'Cannot create temporary results staging directory'
+        return 1
+    }
+}
+pxs_discard_staged_run() {
+    case "${PXS_RUN_STAGE_DIR:-}" in
+        /tmp/pxs-speedtest-stage.*) rm -rf -- "$PXS_RUN_STAGE_DIR" ;;
+    esac
+    PXS_RUN_STAGE_DIR=''
+}
+pxs_publish_staged_run() {
+    [ "$PXS_EXPORT" = 1 ] || return 0
+    local stage="${PXS_RUN_STAGE_DIR:-}" target="$PXS_RESULTS_DIR" file csv_rows json_rows dest tmp
+    [ -n "$stage" ] && [ -s "$stage/history.jsonl" ] && [ -s "$stage/history.csv" ] || {
+        pxs_error 'No complete successful result available to publish'
+        return 1
+    }
+    csv_rows=$(awk 'END {print NR-1}' "$stage/history.csv") || return 1
+    json_rows=$(awk 'END {print NR}' "$stage/history.jsonl") || return 1
+    [ "$csv_rows" -gt 0 ] && [ "$csv_rows" -eq "$json_rows" ] || {
+        pxs_error 'Staged CSV and JSONL do not contain matching complete phases'
+        return 1
+    }
+    # Ensure the original history's schema remains authoritative; never
+    # replace existing history or include staged failures.
+    mkdir -p "$target" || return 1
+    if [ "$PXS_EXPORT_PERFORMANCE" = 1 ]; then mkdir -p "$target/performance" || return 1; fi
+    if [ "$PXS_EXPORT_CSV" = 1 ]; then pxs_ensure_csv_schema "$target/history.csv" || return 1; fi
+    if [ "$PXS_EXPORT_PERFORMANCE" = 1 ]; then
+        for file in "$stage"/performance/*.json; do
+            [ -f "$file" ] || continue
+            dest="$target/performance/${file##*/}"
+            # Keep staging private; apply explicit permissions only when publishing.
+            tmp=$(mktemp "$dest.tmp.XXXXXX") || return 1
+            if ! cat "$file" > "$tmp" \
+                || ! chmod "$PXS_EXPORT_PERFORMANCE_MODE" "$tmp" \
+                || ! mv -f "$tmp" "$dest"; then
+                rm -f "$tmp"
+                pxs_error "Cannot publish performance export: $dest"
+                return 1
+            fi
+        done
+    fi
+    if [ "$PXS_EXPORT_CSV" = 1 ]; then sed '1d' "$stage/history.csv" >> "$target/history.csv" || return 1; fi
+    if [ "$PXS_EXPORT_JSONL" = 1 ]; then cat "$stage/history.jsonl" >> "$target/history.jsonl" || return 1; fi
+    if [ -n "${PXS_SPEEDPING_PHASE_FILE:-}" ] && [ -s "$stage/companion.jsonl" ]; then
+        cat "$stage/companion.jsonl" >> "$PXS_SPEEDPING_PHASE_FILE" \
+            || pxs_warning 'Speedping companion export failed'
+    fi
+    PXS_EXPORT_STATUS=published
+    p_log "Published successful test results to $target"
+    return 0
+}
+pxs_export_phase() {
+    # $1 phase (idle/concurrent/download/upload), $2 DL, $3 UL,
+    # $4-$6 ping target raw logs, $7 result status.
+    [ "$PXS_EXPORT" = 1 ] || return 0
+    local phase="$1" dl="$2" ul="$3" file1="$4" file2="$5" file3="$6" status="${7:-ok}"
+    [ "$status" = ok ] || {
+        pxs_warning "Skipped failed $phase result (status: $status)"
+        return 0
+    }
+    local outputdir="${PXS_RUN_STAGE_DIR:-$PXS_RESULTS_DIR}"
+    local epoch localtime record json safe_run safe_qos safe_mode safe_qdisc
+    local safe_phase safe_server safe_p1 safe_p2 safe_p3 p1 p2 p3 seconds num csvfile jsonfile
+    epoch=$(date +%s)
+    localtime=$(date '+%Y-%m-%dT%H:%M:%S%z')
+    safe_run=$(pxs_export_safe "$PXS_RUN_ID")
+    safe_qos=$(pxs_export_safe "$PXS_QOS_STATE")
+    safe_mode=$(pxs_export_safe "$PXS_QOS_MODE")
+    safe_qdisc=$(pxs_export_safe "$PXS_QDISC")
+    safe_phase=$(pxs_export_safe "$phase")
+    if [ "$TEST_BACKEND" = iperf3 ]; then
+        if [ "$phase" = idle ]; then
+            safe_server=$(pxs_export_host_safe "iperf3:$TESTHOST")
+        else
+            # Port matters when comparing measurements across fallback ports.
+            safe_server=$(pxs_export_host_safe "iperf3:$TESTHOST:$IPERF_PORT")
+        fi
+    else
+        safe_server=$(pxs_export_host_safe "$TESTHOST")
+    fi
+    safe_p1=$(pxs_export_host_safe "$PINGHOST1")
+    safe_p2=$(pxs_export_host_safe "$PINGHOST2")
+    safe_p3=$(pxs_export_host_safe "$PINGHOST3")
+    status=$(pxs_export_safe "$status")
+    case "$phase" in idle) seconds="$IDLEDUR" ;; *) seconds="$SPEEDDUR" ;; esac
+    num="$MAXSTREAMS"
+    # Ensure the exported metrics contain numbers or empty fields only.
+    case "$dl" in '' | *[!0-9.]*) dl='' ;; esac
+    case "$ul" in '' | *[!0-9.]*) ul='' ;; esac
+    p1=$(pxs_ping_export_stats "$file1") || return 1
+    p2=$(pxs_ping_export_stats "$file2") || return 1
+    p3=$(pxs_ping_export_stats "$file3") || return 1
+    record="$safe_run,$epoch,$localtime,$safe_qos,$safe_mode,$safe_qdisc,$safe_phase,$safe_server,$safe_p1,$safe_p2,$safe_p3,$num,$seconds,$dl,$ul,$p1,$p2,$p3,$status,$PXS_AUTORATE_STATE"
+    if ! mkdir -p "$outputdir" 2> /dev/null; then
+        pxs_warning "Cannot create results directory: $outputdir"
+        return 1
+    fi
+    csvfile="$outputdir/history.csv"
+    jsonfile="$outputdir/history.jsonl"
+    if ! pxs_ensure_csv_schema "$csvfile"; then
+        pxs_error 'CSV export skipped to protect existing history.'
+        return 1
+    fi
+    printf '%s\n' "$record" >> "$csvfile" || {
+        pxs_warning 'CSV export failed'
+        return 1
+    }
+    # JSONL is ideal for scripts and analysis tools; all nonnumeric fields are
+    # constrained to an ASCII allow-list before embedding in JSON strings.
+    json=$(printf '%s\n' "$record" | awk -F, '
+      function j(x) { return x=="" ? "null" : x }
+      {
+        printf "{\"run_id\":\"%s\",\"epoch\":%s,\"local_time\":\"%s\",\"qos_state\":\"%s\",\"qos_mode\":\"%s\",\"qdisc\":\"%s\",\"phase\":\"%s\",\"server\":\"%s\",\"primary_host\":\"%s\",\"secondary_host\":\"%s\",\"tertiary_host\":\"%s\",\"streams\":%s,\"seconds\":%s,\"download_mbps\":%s,\"upload_mbps\":%s,\"primary\":{\"min_ms\":%s,\"median_ms\":%s,\"avg_ms\":%s,\"p90_ms\":%s,\"max_ms\":%s,\"loss_pct\":%s,\"rtt_change_ms\":%s,\"samples\":%s},\"secondary\":{\"min_ms\":%s,\"median_ms\":%s,\"avg_ms\":%s,\"p90_ms\":%s,\"max_ms\":%s,\"loss_pct\":%s,\"rtt_change_ms\":%s,\"samples\":%s},\"tertiary\":{\"min_ms\":%s,\"median_ms\":%s,\"avg_ms\":%s,\"p90_ms\":%s,\"max_ms\":%s,\"loss_pct\":%s,\"rtt_change_ms\":%s,\"samples\":%s},\"status\":\"%s\",\"autorate_state\":\"%s\"}",
+          $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,
+          j($12),j($13),j($14),j($15),
+          j($16),j($17),j($18),j($19),j($20),j($21),j($22),j($23),
+          j($24),j($25),j($26),j($27),j($28),j($29),j($30),j($31),
+          j($32),j($33),j($34),j($35),j($36),j($37),j($38),j($39),
+          $40,$41
+      }') || {
+        pxs_warning 'JSONL generation failed'
+        return 1
+    }
+    if [ -z "$json" ] || ! printf '%s\n' "$json" >> "$jsonfile"; then
+        pxs_warning 'JSONL export failed'
+        return 1
+    fi
+    # Companion speedping receives the exact result from this run only.
+    # Avoid reading shared history.jsonl, which may contain other tests.
+    if [ -n "${PXS_SPEEDPING_PHASE_FILE:-}" ] && [ -n "$json" ]; then
+        if [ -n "${PXS_RUN_STAGE_DIR:-}" ]; then
+            printf '%s\n' "$json" >> "$PXS_RUN_STAGE_DIR/companion.jsonl" \
+                || pxs_warning 'Speedping companion staging failed'
+        else
+            printf '%s\n' "$json" >> "$PXS_SPEEDPING_PHASE_FILE" \
+                || pxs_warning 'Speedping companion export failed'
+        fi
+    fi
+    if [ "$PXS_EXPORT_PERFORMANCE" = 1 ] && ! pxs_export_performance "$phase" "$file1" "$file2" "$file3" "$LOADFILE"; then
+        pxs_warning "Supplemental performance export failed for $phase"
+        return 1
+    fi
+    if [ -n "${PXS_RUN_STAGE_DIR:-}" ]; then
+        pxs_note "Staged $phase result pending complete test success"
+    else
+        pxs_success "Saved $phase result to $csvfile"
+    fi
+    return 0
+}
+
+# Supplemental per-phase samples for the detail dashboard.
+# CSV/JSONL aggregate schema remains unchanged.
+pxs_export_performance() {
+    local phase="$1" ping1="$2" ping2="$3" ping3="$4" cpu_file="$5"
+    local outdir="${PXS_RUN_STAGE_DIR:-$PXS_RESULTS_DIR}/performance" dest tmp run safe_phase
+    [ "$PXS_EXPORT" = 1 ] || return 0
+    run=$(pxs_export_safe "$PXS_RUN_ID")
+    safe_phase=$(pxs_export_safe "$phase")
+    [ -n "$run" ] && [ -n "$safe_phase" ] || return 1
+    mkdir -p "$outdir" || return 1
+    dest="$outdir/$run-$safe_phase.json"
+    tmp=$(mktemp "$dest.tmp.XXXXXX") || return 1
+
+    # The exporters write to stdout while stdout is atomically staged in $tmp;
+    # this is not a same-file pipeline, and $tmp is moved to $dest only after validation.
+    # shellcheck disable=SC2094
+    {
+        printf '{"run_id":"%s","phase":"%s","backend":"%s","iperf_port":' "$run" "$safe_phase" "$TEST_BACKEND"
+        if [ "$TEST_BACKEND" = iperf3 ] && [ "$phase" != idle ]; then
+            printf '%s' "$IPERF_PORT"
+        else
+            printf 'null'
+        fi
+        printf ',"autorate_state":"%s","ping":{"primary_ms":' "$PXS_AUTORATE_STATE"
+        pxs_export_ping_samples "$ping1"
+        printf ',"secondary_ms":'
+        pxs_export_ping_samples "$ping2"
+        printf ',"tertiary_ms":'
+        pxs_export_ping_samples "$ping3"
+        printf '},"cpu":'
+        pxs_export_cpu_samples "$cpu_file"
+        if [ "$PXS_AUTORATE_ENABLED" = 1 ]; then
+            if [ -n "$PXS_AUTORATE_CONFIG_JSON" ]; then
+                printf ',"autorate_config":%s' "$PXS_AUTORATE_CONFIG_JSON"
+            fi
+            printf ',"autorate":'
+            pxs_export_autorate || { rm -f "$tmp"; return 1; }
+        fi
+        printf '}\n'
+    } > "$tmp" || {
+        rm -f "$tmp"
+        return 1
+    }
+    # Avoid exposing malformed supplemental records if CPU/ping exporters fail.
+    if command -v jq > /dev/null 2>&1 && ! jq -e . "$tmp" > /dev/null 2>&1; then
+        rm -f "$tmp"
+        return 1
+    fi
+
+    mv -f "$tmp" "$dest" || {
+        rm -f "$tmp"
+        return 1
+    }
+    return 0
+}
+
+# Reply order is preserved; missing replies are represented by packet-loss
+# statistics in history.csv rather than fabricated points in this array.
+pxs_export_ping_samples() {
+    awk '
+        BEGIN { printf "["; sep="" }
+        /time[=<][0-9.]+[[:space:]]*ms/ {
+            s=$0
+            sub(/^.*time[=<]/,"",s)
+            sub(/[[:space:]]*ms.*$/,"",s)
+            if (s ~ /^[0-9]+([.][0-9]+)?$/) {
+                printf "%s%s",sep,s
+                sep=","
+            }
+        }
+        END { printf "]" }
+    ' "$1"
+}
+
+# Reuse the same /proc/stat snapshots as summarize_load(), calculating each
+# core's mean busy percent, sample variation and mean frequency.
+pxs_export_cpu_samples() {
+    awk -v SCRIPT_PID="$$" '
+        $1 == SCRIPT_PID {
+            # Shell CPU plus CPU of children reaped through wait(2).
+
+            ticks=$14+$15
+            child_ticks=$16+$17
+            if (!seen_proc++) {
+                first_proc=ticks
+                first_child_proc=child_ticks
+            }
+            last_proc=ticks
+            last_child_proc=child_ticks
+        }
+        $1 == "cpu" {
+            total=0
+            for(i=2;i<=9;i++) total+=$i
+            if (!seen_cpu++) first_system_total=total
+            last_system_total=total
+        }
+        $1 == "cpufreq" {
+            mhz[$2]+=$3/1000; freq_n[$2]++
+        }
+        $1 ~ /^cpu[0-9]+$/ {
+            core=$1
+            if (!(core in seen)) { seen[core]=1; names[++count]=core }
+            total=0
+            for(i=2;i<=9;i++) total+=$i
+            busy=total-($5+$6+$9)
+            if (core in last_total && total>last_total[core]) {
+                diff=(busy-last_busy[core])/(total-last_total[core])
+                ticks=total-last_total[core]
+                weighted_sumsq[core]+=diff*diff*ticks
+                weighted_ticks[core]+=ticks
+            }
+            if (!(core in first_total)) {
+                first_total[core]=total
+                first_busy[core]=busy
+            }
+            last_total[core]=total; last_busy[core]=busy
+        }
+        END {
+            printf "{\"cores\":["
+            sep=""
+            for(j=1;j<=count;j++) {
+                c=names[j]
+                delta=last_total[c]-first_total[c]
+                avg=delta>0 ? (last_busy[c]-first_busy[c])/delta : 0
+                variance=weighted_ticks[c]>0 ? weighted_sumsq[c]/weighted_ticks[c]-avg*avg : 0
+                if(variance<0)variance=0
+                printf "%s{\"core\":\"%s\",\"avg_pct\":%.3f,\"stddev_pct\":%.3f,\"avg_mhz\":",sep,c,avg*100,sqrt(variance)*100
+                if(freq_n[c])printf "%.1f",mhz[c]/freq_n[c]
+                else printf "null"
+                printf "}"
+                sep=","
+            }
+            valid=seen_proc>1 && seen_cpu>1 && last_system_total>first_system_total
+            shell_delta=last_proc-first_proc
+            child_delta=last_child_proc-first_child_proc
+            if (shell_delta<0) shell_delta=0
+            if (child_delta<0) child_delta=0
+            process_delta=shell_delta+child_delta
+            system_delta=last_system_total-first_system_total
+            printf "],\"script_overhead_pct\":"
+            if (valid) printf "%.3f", shell_delta/system_delta*100
+            else printf "null"
+            printf ",\"test_process_overhead_pct\":"
+            if (valid) printf "%.3f", process_delta/system_delta*100
+            else printf "null"
+            printf ",\"script_cpu_ticks\":"
+            if (valid) printf "%.0f", shell_delta
+            else printf "null"
+            printf ",\"child_cpu_ticks\":"
+            if (valid) printf "%.0f", child_delta
+            else printf "null"
+            printf ",\"test_process_cpu_ticks\":"
+            if (valid) printf "%.0f", process_delta
+            else printf "null"
+            printf ",\"system_cpu_ticks\":"
+            if (valid) printf "%.0f", system_delta
+            else printf "null"
+            printf "}"
+        }
+    ' "$1"
+}
+
+#   Latency Summary
+summarize_pings() {
+    local pingfile="$1"
+    local hostlabel="$2"
+    awk -v HOSTLABEL="$hostlabel" -v COLOR="$C_RESET" -v GREEN="$C_GREEN" -v CYAN="$C_CYAN" -v ORANGE="$C_ORANGE" -v RED="$C_RED" -v BRIGHT="$C_BRIGHT_RED" -v PURPLE="$C_PURPLE" -v MUTED="$C_MUTED" '
+    function ceil(x) { return (x == int(x)) ? x : int(x) + 1 }
+    function latency_color(ms) { return (ms <= 20) ? GREEN : (ms <= 40) ? CYAN : (ms <= 75) ? ORANGE : (ms <= 150) ? RED : BRIGHT }
+    function loss_color(pct) { return (pct == 0) ? GREEN : (pct < 1) ? ORANGE : BRIGHT }
+    function metric(name, value) { printf("%9s: %s%7.3f%s\n", name, latency_color(value), value, COLOR) }
+    /time[=<][0-9.]+[[:space:]]*ms/ {
+        line=$0
+        sub(/^.*time[=<]/, "", line)
+        sub(/[[:space:]]*ms.*$/, "", line)
+        if (line ~ /^[0-9.]+$/) {
+            n++
+            times[n]=line+0
+            sum+=line
+        }
+    }
+    /packets transmitted/ {
+        tx=($1 ~ /^[0-9]+$/) ? $1+0 : 0
+        rx=""
+        for (i=2; i<=NF; i++) {
+            if ($i == "received,") {
+                r=(i>2 && $(i-1)=="packets") ? $(i-2) : $(i-1)
+                if (r ~ /^[0-9]+$/) rx=r+0
+            }
+        }
+    }
+    END {
+        for (i=1; i<=n; i++)
+            for (j=i+1; j<=n; j++)
+                if (times[j] < times[i]) {
+                    t=times[i]; times[i]=times[j]; times[j]=t
+                }
+        loss_text=MUTED "N/A" COLOR
+        if (tx > 0 && rx != "" && rx <= tx) {
+            loss=(tx-rx)*100/tx
+            loss_text=loss_color(loss) sprintf("%.2f%%",loss) COLOR
+        }
+        printf("\n %sPing target: %s%s\n", PURPLE, HOSTLABEL, COLOR)
+        printf("  Latency: [in msec, %d replies, %s packet loss]\n", n, loss_text)
+        if (n > 0) {
+            p10i=ceil(n*0.10); if (p10i < 1) p10i=1
+            p90i=ceil(n*0.90); if (p90i < 1) p90i=1
+            if (n % 2)
+                med=times[(n+1)/2]
+            else
+                med=(times[n/2] + times[n/2+1])/2
+            metric("Min", times[1])
+            metric("10pct", times[p10i])
+            metric("Median", med)
+            metric("Avg", sum/n)
+            metric("90pct", times[p90i])
+            metric("Max", times[n])
+        } else {
+            printf("  %sNo ping replies received.%s\n", BRIGHT, COLOR)
+        }
+    }' "$pingfile"
+}
+#   Load Summary
+summarize_load() {
+    awk -v SCRIPT_PID=$$ '
+    $1 == "cpufreq" {
+        sum_freq[$2]+=$3/1000
+        n_freq_samp[$2]++
+    }
+    $1 == SCRIPT_PID {
+        tot=$14+$15
+        child_tot=$16+$17
+        if (!seen_proc++) {
+            init_proc_cpu=tot
+            init_child_cpu=child_tot
+        }
+        proc_cpu=tot-init_proc_cpu
+        child_cpu=child_tot-init_child_cpu
+    }
+    $1 == "cpu" {
+        tot=0
+        for (f=2; f<=9; f++) tot+=$f
+        if (!seen_cpu++) init_cpu=tot
+        tot_cpu=tot-init_cpu
+        n_load_samp++
+    }
+    $1 ~ /^cpu[0-9]+$/ {
+        tot=0
+        for (f=2; f<=9; f++) tot+=$f
+        usg=tot-($5+$6+$9)
+        if (!($1 in init_tot)) {
+            init_tot[$1]=tot
+            init_usg[$1]=usg
+            cpus[n_cpus++]=$1
+        }
+        if (($1 in last_tot) && tot>last_tot[$1]) {
+            ticks=tot-last_tot[$1]
+            fraction=(usg-last_usg[$1])/ticks
+            weighted_sumsq[$1]+=fraction*fraction*ticks
+            weighted_ticks[$1]+=ticks
+        }
+        last_tot[$1]=tot
+        last_usg[$1]=usg
+    }
+    END {
+        printf(" CPU Load: [in %% busy (avg +/- std dev)")
+        for (i in sum_freq)
+            if (sum_freq[i]>0) {
+                printf(" @ avg frequency")
+                break
+            }
+        if (n_load_samp>0) n_load_samp--
+        printf(", %d samples]\n", n_load_samp)
+        for (i=0; i<n_cpus; i++) {
+            c=cpus[i]
+            if (n_load_samp>0) {
+                delta_tot=last_tot[c]-init_tot[c]
+                avg_usg=(delta_tot>0) ? (last_usg[c]-init_usg[c])/delta_tot : 0
+                std_usg=(weighted_ticks[c]>0 ? weighted_sumsq[c]/weighted_ticks[c]-avg_usg^2 : 0)
+                std_usg=(std_usg>0) ? sqrt(std_usg) : 0
+                printf("%9s: %5.1f +/- %4.1f", c, avg_usg*100, std_usg*100)
+                avg_freq=(n_freq_samp[c]>0) ? sum_freq[c]/n_freq_samp[c] : 0
+                if (avg_freq>0) printf("  @ %4d MHz", avg_freq)
+                printf("\n")
+            }
+        }
+        printf(" Overhead: [in %% used of total CPU available]\n")
+        if (seen_proc>1 && seen_cpu>1 && tot_cpu>0) {
+            shell_ticks=(proc_cpu>0 ? proc_cpu : 0)
+            child_ticks=(child_cpu>0 ? child_cpu : 0)
+            printf("%14s: %7.3f\n", "Test processes", (shell_ticks+child_ticks)/tot_cpu*100)
+            printf("%14s: %7.3f\n", "Shell only", shell_ticks/tot_cpu*100)
+        } else {
+            printf("%14s:   n/a\n", "Test processes")
+            printf("%14s:   n/a\n", "Shell only")
+        }
+    }' "$1"
+}
+# Speed Summary
+summarize_speed() {
+    local speed
+    speed=$(awk '{s+=$1} END {printf "%.2f", s}' "$2")
+    case "$1" in
+        Download) printf '%9s: %b%s Mbps%b\n' "$1" "$C_CYAN" "$speed" "$C_RESET" ;;
+        Upload) printf '%9s: %b%s Mbps%b\n' "$1" "$C_GREEN" "$speed" "$C_RESET" ;;
+        *) printf '%9s: %s Mbps\n' "$1" "$speed" ;;
+    esac
+}
+# CPU Load Sampling
+sample_load() {
+    # TERM is deferred until foreground cat/grep writers finish, preserving
+    # the output file. Sleep is instead an interruptible background wait, so
+    # stopping the sampler does not extend the test by another full second.
+    local sleep_pid=''
+    trap '
+        if [ -n "$sleep_pid" ]; then
+            kill "$sleep_pid" 2>/dev/null || :
+            wait "$sleep_pid" 2>/dev/null || :
+        fi
+        exit 0
+    ' TERM
+    local cpus
+    cpus="$(find /sys/devices/system/cpu -name 'cpu[0-9]*' 2> /dev/null)"
+    local f="cpufreq/scaling_cur_freq"
+    cat /proc/$$/stat
+    grep "^cpu[0-9]*" /proc/stat
+    while :; do
+        sleep 1s &
+        sleep_pid=$!
+        wait "$sleep_pid" 2> /dev/null || :
+        sleep_pid=''
+        grep "^cpu[0-9]*" /proc/stat
+        for c in $cpus; do
+            [ -r "$c/$f" ] && echo "cpufreq $(basename "$c") $(cat "$c/$f")"
+        done
+    done
+}
+# Record synchronized final CPU and script counters once per phase.
+# Both console summary and performance JSON use these exact samples.
+finish_load_samples() {
+    [ -f "${LOADFILE:-}" ] || return 1
+    grep "^cpu[0-9]*" /proc/stat >> "$LOADFILE" || return 1
+    cat /proc/$$/stat >> "$LOADFILE"
+}
+# <-----> START PRINT FUNCTIONS <----->
+print_dots() { # Prints dots (Currently Unused)
+    while :; do
+        printf "."
+        sleep 1s
+    done
+}
+# Single owner of the interactive display; the parent waits for it before
+# printing results or fallback warnings. No cursor escapes in piped/cron output.
+print_timer() {
+    local duration="$1" start_time="$2" style="$3" show_runtime="$4"
+    local elapsed=0 filled=0 empty=0 percent=0 now frame='' rows=2 drawn=0
+    local bar='' spaces='' refresh=1 stop=''
+    trap 'stop=discard' TERM HUP INT
+    trap 'stop=keep' USR1
+    [ "$style" != countdown ] || rows=1
+    if [ "$show_runtime" = 1 ]; then
+        rows=$((rows + 12))
+        # Use fractional sleep where supported; do not require a new package.
+        if sleep 0.0 2>/dev/null; then refresh=0.5; fi
+    fi
+    while :; do
+        if [ "$stop" = discard ]; then
+            if [ "$drawn" = 1 ]; then
+                if [ "$PXS_COLOR_ENABLED" = 1 ]; then
+                    printf '\033[%sA\r\033[J' "$rows"
+                else
+                    printf '\n'
+                fi
+            fi
+            return 0
+        fi
+        now=$(date +%s)
+        elapsed=$((now - start_time))
+        [ "$elapsed" -ge 0 ] || elapsed=0
+        [ "$elapsed" -le "$duration" ] || elapsed="$duration"
+        percent=$((elapsed * 100 / duration))
+        filled=$((elapsed * 30 / duration))
+        empty=$((30 - filled))
+        # Build the entire frame before writing it, avoiding partial redraws
+        # if the parent requests a stop during state-file collection.
+        frame=$(
+            if [ "$show_runtime" = 1 ]; then pxs_autorate_runtime live; fi
+            if [ "$style" = countdown ]; then
+                printf '  %sTest Running with [%ds] remaining!%s\n' "$C_ORANGE" "$((duration - elapsed))" "$C_RESET"
+            else
+                bar=$(printf '%*s' "$filled" '' | tr ' ' '#')
+                spaces=$(printf '%*s' "$empty" '' | tr ' ' '-')
+                printf '  %s[%s%s] %3d%%%s\n' "$C_CYAN" "$bar" "$spaces" "$percent" "$C_RESET"
+                printf '  %sElapsed:%s %s%02d:%02d%s  |  %sRemaining:%s %s%02d:%02d%s\n' \
+                    "$C_MUTED" "$C_RESET" "$C_GREEN" "$((elapsed / 60))" "$((elapsed % 60))" "$C_RESET" \
+                    "$C_MUTED" "$C_RESET" "$C_ORANGE" "$(((duration - elapsed) / 60))" "$(((duration - elapsed) % 60))" "$C_RESET"
+            fi
+        )
+        [ "$stop" != discard ] || continue
+        if [ "$drawn" = 1 ] && [ "$PXS_COLOR_ENABLED" = 1 ]; then
+            printf '\033[%sA\r\033[J%s\n' "$rows" "$frame"
+        else
+            printf '%s\n' "$frame"
+            drawn=1
+        fi
+        [ "$stop" != keep ] || return 0
+        sleep "$refresh"
+    done
+}
+start_timer() {
+    local duration="$1" start_time="$2" style=bar show_runtime=0
+    local dimensions='' height=24 width=80
+    [ "$CRON_MODE" = 0 ] && [ -t 1 ] && [ "${TERM:-}" != dumb ] || return 0
+    # Avoid wrapping the fixed-height live frame in a small terminal.
+    dimensions=$(stty size <&1 2>/dev/null) || dimensions=''
+    case "$dimensions" in
+        *' '*)
+            height=${dimensions%% *}
+            width=${dimensions##* }
+            ;;
+    esac
+    case "$height:$width" in *[!0-9:]*|:*|*:) height=24; width=80 ;; esac
+    [ "$height" -ge 3 ] && [ "$width" -ge 60 ] || return 0
+    [ "$SHOW_PROGRESS" = 1 ] || style=countdown
+    if [ "$PXS_AUTORATE_ENABLED" = 1 ] && [ "$height" -ge 16 ] && [ "$width" -ge 72 ]; then
+        show_runtime=1
+    fi
+    print_timer "$duration" "$start_time" "$style" "$show_runtime" &
+    TIMER_PID=$!
+}
+# <-----> END PRINT FUNCTIONS <----->
+# <-----> START SPEEDTEST FUNCTION <----->
+start_iperf3() {
+    local direction="$1"
+    set -- iperf3 "$TESTPROTO" -c "$TESTHOST" -p "$IPERF_PORT" -P "$MAXSTREAMS" -t "$SPEEDDUR" -J
+    case "$direction" in
+        Download) set -- "$@" -R ;;
+        Upload) : ;;
+        Bidirectional) set -- "$@" --bidir ;;
+        *)
+            pxs_error "Invalid iperf3 direction: $direction"
+            return 2
+            ;;
+    esac
+    "$@" > "$IPERF_JSONFILE" 2> "$IPERF_ERRFILE" &
+    IPERF_PID=$!
+}
+kill_iperf3() {
+    [ -n "$IPERF_PID" ] || return 0
+    kill "$IPERF_PID" 2> /dev/null || :
+    wait "$IPERF_PID" 2> /dev/null || :
+    IPERF_PID=
+}
+iperf3_mbps() {
+    # Missing/non-numeric receiver-side summaries must fail, not show 0 Mbps.
+    local bits
+    bits=$(jq -er "$1 | select(type == \"number\" and . >= 0)" "$IPERF_JSONFILE") || return 1
+    awk -v bits="$bits" 'BEGIN { printf "%.2f\n", bits / 1000000 }'
+}
+wait_iperf3() {
+    local direction="$1" dlfile="$2" ulfile="$3" dl='' ul=''
+    [ -n "$IPERF_PID" ] || return 1
+    if ! wait "$IPERF_PID"; then
+        IPERF_PID=
+        return 1
+    fi
+    IPERF_PID=
+    # A busy server may include an error alongside otherwise parseable JSON.
+    # Require a successful end summary, not merely numeric-looking fields.
+    jq -e 'type == "object" and (.error == null) and (.end != null)' "$IPERF_JSONFILE" > /dev/null 2>&1 || return 1
+    case "$direction" in
+        Download)
+            dl=$(iperf3_mbps '.end.sum_received.bits_per_second') || return 1
+            printf '%s\n' "$dl" > "$dlfile" || return 1
+            ;;
+        Upload)
+            ul=$(iperf3_mbps '.end.sum_received.bits_per_second') || return 1
+            printf '%s\n' "$ul" > "$dlfile" || return 1
+            ;;
+        Bidirectional)
+            dl=$(iperf3_mbps '.end.sum_received_bidir_reverse.bits_per_second') || return 1
+            ul=$(iperf3_mbps '.end.sum_received.bits_per_second') || return 1
+            printf '%s\n' "$dl" > "$dlfile" || return 1
+            printf '%s\n' "$ul" > "$ulfile" || return 1
+            ;;
+        *) return 2 ;;
+    esac
+}
+kill_timer() {
+    [ -n "${TIMER_PID:-}" ] || return 0
+    if [ "${1:-}" = keep ]; then
+        kill -USR1 "$TIMER_PID" 2>/dev/null || :
+    else
+        kill -TERM "$TIMER_PID" 2>/dev/null || :
+    fi
+    wait "$TIMER_PID" 2>/dev/null || :
+    TIMER_PID=
+}
+kill_load() {
+    [ -n "${LOAD_PID:-}" ] || return 0
+    kill "$LOAD_PID" 2> /dev/null || :
+    wait "$LOAD_PID" 2> /dev/null || :
+    LOAD_PID=
+}
+kill_dots() {
+    [ -n "${DOTS_PID:-}" ] || return 0
+    kill "$DOTS_PID" 2> /dev/null || :
+    wait "$DOTS_PID" 2> /dev/null || :
+    DOTS_PID=
+}
+kill_pings() {
+    # SIGINT asks ping to print its final packet-loss summary before exiting.
+    [ -n "$PING_PID1" ] && kill -INT "$PING_PID1" 2> /dev/null
+    [ -n "$PING_PID2" ] && kill -INT "$PING_PID2" 2> /dev/null
+    [ -n "$PING_PID3" ] && kill -INT "$PING_PID3" 2> /dev/null
+    [ -n "$PING_PID1" ] && wait "$PING_PID1" 2> /dev/null
+    [ -n "$PING_PID2" ] && wait "$PING_PID2" 2> /dev/null
+    [ -n "$PING_PID3" ] && wait "$PING_PID3" 2> /dev/null
+    PING_PID1=
+    PING_PID2=
+    PING_PID3=
+}
+kill_background_and_exit() {
+    trap - HUP INT TERM
+    kill_timer
+    pxs_autorate_discard
+    printf "\n"
+    pxs_warning "CTRL+C Detected: Exiting [pXs-Speedtest]"
+    kill_iperf3
+    kill_load
+    kill_dots
+    kill_pings
+    rm -f "$DLFILE" "$ULFILE" "$LOADFILE" "$PINGFILE1" "$PINGFILE2" "$PINGFILE3" "${IPERF_ERRFILE:-}" "${IPERF_JSONFILE:-}"
+    p_log "Run ${PXS_RUN_ID:-unknown} interrupted; staged results discarded"
+    exit 1
+}
+cleanup() {
+    pxs_autorate_discard
+    kill_timer
+    kill_iperf3
+    kill_load
+    kill_dots
+    kill_pings
+}
+# Only offer a menu on a successful foreground terminal run. Keep the
+# original detailed stream for automation, failures and explicit --verbose.
+pxs_compact_enabled() {
+    [ "$PXS_VERBOSE" = 0 ] && pxs_report_terminal
+}
+
+pxs_report_terminal() {
+    [ "$CRON_MODE" = 0 ] &&
+        [ -t 0 ] && [ -t 1 ] && [ -n "${TERM:-}" ] && [ "$TERM" != dumb ]
+}
+
+pxs_summary_rows() {
+    local phase="$1" a='' b='' c=''
+    if [ "$phase" != Idle ]; then
+        a=$(pxs_ping_export_stats "$PINGFILE1") || a=''
+        b=$(pxs_ping_export_stats "$PINGFILE2") || b=''
+        c=$(pxs_ping_export_stats "$PINGFILE3") || c=''
+    fi
+    LC_ALL=C awk -v phase="$phase" -v baseline="$TESTIDLE" -v cyan="$C_CYAN" -v reset="$C_RESET" \
+        -v green="$C_GREEN" -v orange="$C_ORANGE" -v red="$C_RED" -v bright="$C_BRIGHT_RED" \
+        -v muted="$C_MUTED" -v purple="$C_PURPLE" \
+        -v h1="$PINGHOST1" -v h2="$PINGHOST2" -v h3="$PINGHOST3" \
+        -v i1="$BASELINE1" -v i2="$BASELINE2" -v i3="$BASELINE3" \
+        -v l1="$a" -v l2="$b" -v l3="$c" '
+        # Pad before adding escapes. Match the detailed RTT and delta bands.
+        function cell(color,s) { return color sprintf("%8s",s) reset }
+        function missing() { return cell(muted,"N/A") }
+        function ms(x,    v) {
+            if(x=="") return missing()
+            v=x+0
+            return cell(v<=20 ? green : v<=40 ? cyan : v<=75 ? orange : v<=150 ? red : bright,sprintf("%.2f",v))
+        }
+        function delta(a,b,    d) {
+            if(a=="" || b=="") return missing()
+            d=b-a
+            return cell(d<=5 ? green : d<=10 ? cyan : d<=20 ? orange : d<=50 ? red : bright,sprintf("%+.2f",d))
+        }
+        function loss(x) {
+            if(x=="") return missing()
+            return cell(x+0==0 ? green : x+0<1 ? orange : bright,sprintf("%.2f%%",x))
+        }
+        function row(host,idle,loaded,    i,l) {
+            split(idle,i,",")
+            split(loaded,l,",")
+            if(length(host)>16) {
+                printf "  %s%s%s\n",cyan,host,reset
+                host=""
+            }
+            printf "  %s%-16s%s ",cyan,host,reset
+            if(compare)
+                printf "%s %s %s %s\n",ms(i[3]),ms(l[3]),delta(i[3],l[3]),loss(l[6])
+            else if(phase=="Idle")
+                printf "%s %s %s %s\n",ms(i[1]),ms(i[3]),ms(i[5]),loss(i[6])
+            else
+                printf "%s %s %s %s\n",ms(l[1]),ms(l[3]),ms(l[5]),loss(l[6])
+        }
+        BEGIN {
+            compare=(phase!="Idle" && baseline==1)
+            if(phase=="Download" || phase=="Upload")
+                printf "  %s%s%s\n",purple,phase,reset
+            printf "  %-16s %8s %8s %8s %8s\n","Target",(compare?"Idle":"Min"),(compare?"Loaded":"Avg"),(compare?"Delta":"Max"),"Loss"
+            row(h1,i1,l1)
+            row(h2,i2,l2)
+            row(h3,i3,l3)
+        }'
+}
+
+pxs_summary_cpu() {
+    # The detailed renderer already calculated process overhead for each phase.
+    LC_ALL=C awk -v mode="$TESTSPEED" -v cyan="$C_CYAN" -v reset="$C_RESET" '
+        function pct(x) {return x=="n/a" ? "N/A" : x "%"}
+        /^ *Test processes:/ { test=pct($NF) }
+        /^ *Shell only:/ {
+            label=(mode==1 ? (++n==1 ? "Download" : "Upload") : (mode==0 ? "Idle" : "Loaded"))
+            printf "  %-12s Test CPU %s%8s%s   Shell CPU %s%8s%s\n",label,cyan,test,reset,cyan,pct($NF),reset
+        }' "$1"
+}
+
+pxs_compact_report() {
+    local mode='Idle only' file="$PXS_REPORT_FILE" endpoint="$EFFECTIVE_HOST"
+    case "$endpoint" in *:*) endpoint="[$endpoint]" ;; esac
+    case "$TESTSPEED" in
+        1) mode="Sequential | ${SPEEDDUR}s/phase | $MAXSTREAMS streams" ;;
+        2) mode="Concurrent | ${SPEEDDUR}s | $MAXSTREAMS streams" ;;
+    esac
+    pxs_report_title 'Test Completed'
+    if [ "$TESTSPEED" != 0 ]; then
+        file="$PXS_LOADED_REPORT"
+        pxs_field 'Endpoint' "$endpoint:$EFFECTIVE_PORT"
+        if [ "$EFFECTIVE_PORT" != "$CONFIGURED_PORT" ] || [ "$EFFECTIVE_HOST" != "$CONFIGURED_HOST" ]; then
+            pxs_field 'Configured' "$CONFIGURED_HOST:$CONFIGURED_PORT"
+        fi
+    fi
+    pxs_field 'Mode' "$mode" "$C_PURPLE"
+    [ "$TESTIDLE" = 0 ] || pxs_field 'Idle duration' "${IDLEDUR}s"
+    pxs_field 'QoS' "$PXS_SUMMARY_QOS"
+    case "$PXS_AUTORATE_STATE" in
+        on) pxs_field 'Autorate' 'Enabled' "$C_GREEN" ;;
+        off) pxs_field 'Autorate' 'Disabled' "$C_MUTED" ;;
+        *) pxs_field 'Autorate' 'Unknown' "$C_YELLOW" ;;
+    esac
+    pxs_field 'Date / Time' "${PXS_REPORT_TIME:-$(date '+%m/%d/%y - %I:%M:%S %p')}" "$C_MUTED"
+    if [ "$TESTSPEED" != 0 ]; then
+        pxs_heading 'Throughput'
+        pxs_field 'Download' "$PXS_SUMMARY_DL Mbps"
+        pxs_field 'Upload' "$PXS_SUMMARY_UL Mbps" "$C_GREEN"
+    fi
+    if [ "$TESTSPEED" = 0 ]; then
+        pxs_heading 'Idle Latency | RTT (ms)'
+        pxs_summary_rows Idle
+    else
+        if [ "$TESTIDLE" = 1 ]; then
+            pxs_heading 'Latency & Bufferbloat | Mean RTT (ms)'
+        else
+            pxs_heading 'Loaded Latency | RTT (ms)'
+        fi
+        printf '%s\n' "$PXS_SUMMARY_ROWS"
+    fi
+    pxs_heading 'Performance'
+    pxs_summary_cpu "$file"
+    printf '\n'
+    pxs_render_status PASS "$C_GREEN" 'Test completed successfully.'
+    if [ "$PXS_EXPORT_STATUS" = published ]; then
+        pxs_render_status PASS "$C_GREEN" 'Results exported successfully.'
+    fi
+}
+
+# Read the report on stdin and the user's choices on fd 3. No external pager.
+pxs_page_report() {
+    local size rows line answer count=0
+    size=$(stty size <&3 2>/dev/null) || size=''
+    rows=${size%% *}
+    case "$rows" in ''|*[!0-9]*) rows=24 ;; esac
+    [ "$rows" -ge 5 ] || rows=24
+    while IFS= read -r line; do
+        if [ "$count" -ge "$((rows - 2))" ]; then
+            printf '%s[Enter] More    [Q] Exit%s ' "$C_CYAN" "$C_RESET"
+            IFS= read -r answer <&3 || answer=q
+            case "$answer" in q|Q) cat >/dev/null; return 0 ;; esac
+            count=0
+        fi
+        printf '%s\n' "$line"
+        count=$((count + 1))
+    done
+}
+
+pxs_final_report() {
+    local answer summary
+    # Freeze the completion time before any menu input or pager delay.
+    PXS_REPORT_TIME=$(date '+%m/%d/%y - %I:%M:%S %p') || PXS_REPORT_TIME='Unavailable'
+    if [ "${backend_failed:-0}" -eq 0 ] && pxs_compact_enabled; then
+        # Finish formatting before clearing so the terminal gets one frame.
+        summary=$(pxs_compact_report) || { pxs_detailed_report banner; return; }
+        pxs_clear_screen
+        printf '%s\n\n%s[D] Detailed Report    [Q/Enter] Exit%s ' "$summary" "$C_CYAN" "$C_RESET"
+        IFS= read -r answer || return 0
+        case "$answer" in
+            d|D)
+                pxs_clear_screen
+                { pxs_detailed_report banner | pxs_page_report; } 3<&0 || :
+                ;;
+        esac
+        return 0
+    fi
+    if [ "${backend_failed:-0}" -eq 0 ] && pxs_report_terminal; then
+        pxs_clear_screen
+        pxs_detailed_report banner
+    else
+        pxs_detailed_report
+    fi
+}
+
+pxs_detailed_report() {
+    # The pager pipes stdout, so the caller identifies interactive details.
+    if [ "${1:-}" = banner ]; then
+        pxs_report_title 'Detailed Test Report'
+    else
+        pxs_heading 'Final Test Report'
+    fi
+    pxs_test_overview resolved "${1:-}"
+    if [ "$IDLEONLY" = 0 ] && [ "$QOSMATE_MISSING" = 0 ]; then
+        pxs_qos_overview
+    fi
+    pxs_export_overview
+    if [ "${backend_failed:-0}" -eq 0 ]; then
+        if [ -n "$EFFECTIVE_PORT" ]; then
+            pxs_render_status PASS "$C_GREEN" "Connection established on $EFFECTIVE_HOST:$EFFECTIVE_PORT."
+        else
+            pxs_render_status PASS "$C_GREEN" 'Idle latency measurement completed.'
+        fi
+        if [ "$PXS_EXPORT_STATUS" = published ]; then
+            pxs_render_status PASS "$C_GREEN" "Results exported to $PXS_RESULTS_DIR."
+        fi
+    else
+        pxs_render_status FAIL "$C_BRIGHT_RED" "${PXS_LAST_FAILURE:-Test failed. See earlier diagnostics.}"
+    fi
+    [ -z "$PXS_REPORT_FILE" ] || [ ! -s "$PXS_REPORT_FILE" ] || cat "$PXS_REPORT_FILE" || :
+    if [ -s "$PXS_LOADED_REPORT" ]; then
+        cat "$PXS_LOADED_REPORT" || pxs_warning 'Cannot display loaded report'
+    fi
+}
+pxs_discard_report() {
+    [ -z "${PXS_REPORT_FILE:-}" ] || rm -f "$PXS_REPORT_FILE"
+    [ -z "${PXS_LOADED_REPORT:-}" ] || rm -f "$PXS_LOADED_REPORT"
+    PXS_REPORT_FILE=''
+    PXS_LOADED_REPORT=''
+}
+cleanupandexit() {
+    cleanup
+    pxs_final_report
+    if [ "${backend_failed:-0}" -eq 0 ]; then
+        p_log "Run ${PXS_RUN_ID:-unknown} completed successfully"
+    else
+        p_error "Run ${PXS_RUN_ID:-unknown} failed (status ${backend_failed:-1})"
+    fi
+    exit "${backend_failed:-0}"
+}
+dep_checked_status=0
+pxs_is_openwrt() {
+    [ -f /etc/openwrt_release ]
+}
+check_dependencies() {
+    local iperf_installed=0 jq_installed=0 tc_installed=0 qosmate_installed=0
+    local sleep_status=skipped
+    pxs_heading "Dependency Check & Status"
+    pxs_field '[PXS-ENVIRONMENT]' "Installed" "$C_GREEN"
+    if [ -n "$PXS_LOGGER_BIN" ]; then
+        pxs_field '[PXS-LOGGER]' "Installed" "$C_GREEN"
+    else
+        pxs_field '[PXS-LOGGER]' "Optional (stderr fallback)" "$C_YELLOW"
+    fi
+    if command -v iperf3 > /dev/null 2>&1; then
+        pxs_field '[IPERF3]' "Installed" "$C_GREEN"
+        iperf_installed=1
+    else
+        pxs_field '[IPERF3]' 'Not Installed' "$C_RED"
+        iperf_installed=0
+    fi
+    if command -v jq > /dev/null 2>&1; then
+        pxs_field '[JQ]' 'Installed' "$C_GREEN"
+        jq_installed=1
+    else
+        pxs_field '[JQ]' 'Not Installed' "$C_RED"
+        jq_installed=0
+    fi
+    if pxs_is_openwrt; then
+        if ! command -v apk > /dev/null 2>&1; then
+            sleep_status=apk_missing
+            pxs_field '[COREUTILS-SLEEP]' 'Cannot check (apk unavailable)' "$C_RED"
+        elif ! apk info -e coreutils-sleep > /dev/null 2>&1; then
+            sleep_status=package_missing
+            pxs_field '[COREUTILS-SLEEP]' 'Not installed or package query failed' "$C_RED"
+        elif ! sleep 0.5 2>/dev/null; then
+            sleep_status=unsupported
+            pxs_field '[COREUTILS-SLEEP]' 'Active sleep does not support fractions' "$C_RED"
+        else
+            sleep_status=ready
+            pxs_field '[COREUTILS-SLEEP]' 'Installed (fractional sleep available)' "$C_GREEN"
+        fi
+    fi
+    if ! tc -V > /dev/null 2>&1; then
+        pxs_field '[TC-FULL]' 'Not Installed' "$C_RED"
+        tc_installed=0
+    else
+        pxs_field '[TC-FULL]' 'Installed' "$C_GREEN"
+        tc_installed=1
+    fi
+    # QoSmate remains optional; init-script existence is the installation check.
+    if [ -x "${PXS_QOSMATE_INIT:-/etc/init.d/qosmate}" ]; then
+        pxs_field '[QOSMATE]' 'Installed' "$C_GREEN"
+        qosmate_installed=1
+        QOSMATE_MISSING=0
+    else
+        pxs_field '[QOSMATE]' 'Not Installed' "$C_RED"
+        qosmate_installed=0
+        QOSMATE_MISSING=1
+    fi
+    case "$sleep_status" in
+        apk_missing)
+            pxs_error 'apk is unavailable; cannot verify required coreutils-sleep'
+            return 1 ;;
+        package_missing)
+            pxs_error 'coreutils-sleep is required on OpenWrt; install it with apk or check the package database'
+            return 1 ;;
+        unsupported)
+            pxs_error 'The active sleep command does not support fractional seconds; check command resolution'
+            return 1 ;;
+    esac
+    # Check-only and unattended runs must never prompt or install packages.
+    # Keep the existing installation workflow for interactive measurements.
+    if [ "$CHECK_ONLY" = 1 ] || [ "$CRON_MODE" = 1 ] || [ ! -t 0 ]; then
+        local missing_required=0
+        if [ "$iperf_installed" -eq 0 ]; then
+            pxs_error 'iperf3 is required but not installed'
+            missing_required=1
+        fi
+        if [ "$jq_installed" -eq 0 ]; then
+            pxs_error 'jq is required but not installed'
+            missing_required=1
+        fi
+        if [ "$qosmate_installed" -eq 0 ]; then
+            pxs_warning 'QoSmate is not installed; traffic shaping diagnostics unavailable'
+        elif [ "$tc_installed" -eq 0 ]; then
+            pxs_warning 'tc is not installed; QoSmate runtime verification unavailable'
+        fi
+        return "$missing_required"
+    fi
+    if [ "$iperf_installed" -eq 0 ]; then
+        pxs_warning "iperf3 is not installed, do you want to install it?"
+        pxs_prompt 'Install iperf3 now? (y/N): '
+        IFS= read -r install_iperf
+        if [ "$install_iperf" = "y" ] || [ "$install_iperf" = "Y" ]; then
+            pxs_note "Updating package index.."
+            if ! apk update > /dev/null 2>&1; then
+                pxs_warning "Failed to update package index" && exit 1
+            else
+                pxs_note "Installing iperf3..."
+                if ! apk add iperf3 > /dev/null 2>&1; then
+                    pxs_warning "Failed to install iperf3"
+                    exit 1
+                else
+                    dep_checked_status=1
+                fi
+            fi
+        else
+            pxs_error "iperf3 installation skipped"
+            exit 1
+        fi
+    fi
+    if [ "$jq_installed" -eq 0 ]; then
+        pxs_warning "jq is not installed, do you want to install it?"
+        pxs_prompt 'Install jq now? (y/N): '
+        IFS= read -r install_jq
+        if [ "$install_jq" = "y" ] || [ "$install_jq" = "Y" ]; then
+            pxs_note "Updating package index.."
+            if ! apk update > /dev/null 2>&1; then
+                pxs_warning "Failed to update package index" && exit 1
+            else
+                pxs_note "Installing jq..."
+                if ! apk add jq > /dev/null 2>&1; then
+                    pxs_warning "Failed to install jq" && exit 1
+                else
+                    dep_checked_status=1
+                fi
+            fi
+        else
+            pxs_error "jq installation skipped, can not run exporter, exiting"
+            exit 1
+        fi
+    fi
+    if [ $qosmate_installed -eq 0 ]; then
+        pxs_warning "QoSmate (Traffic Shaping) is not installed"
+        pxs_note "If you want to use traffic shaping features, please install QoSmate"
+        pxs_note "Instructions can be found @ https://github.com/hudra0/qosmate"
+        pxs_prompt 'Press Enter to continue...'
+        IFS= read -r dummy
+    else
+        if [ $tc_installed -eq 0 ]; then
+            pxs_warning "tc is not installed, would you like to install it?"
+            pxs_prompt 'Install tc now? (y/N): '
+            IFS= read -r install_tc
+            if [ "$install_tc" = "y" ] || [ "$install_tc" = "Y" ]; then
+                pxs_note "Updating package index.."
+                if ! apk update > /dev/null 2>&1; then
+                    pxs_warning "Failed to update package index" && exit 1
+                else
+                    pxs_note "Installing tc-full..."
+                    if ! apk add tc-full > /dev/null 2>&1; then
+                        pxs_warning "Failed to install tc" && exit 1
+                    else
+                        dep_checked_status=1
+                    fi
+                fi
+            else
+                pxs_warning "tc installation skipped, some features may not work properly"
+            fi
+        fi
+    fi
+}
+# The baseline is retained in memory, independent of export settings and retries.
+# Use the existing aggregate parser so terminal deltas match saved phase metrics.
+pxs_bufferbloat_row() {
+    local host="$1" baseline="$2" loaded
+    loaded=$(pxs_ping_export_stats "$3") || loaded=''
+    LC_ALL=C awk -v host="$host" -v baseline="$baseline" -v loaded="$loaded" \
+        -v RESET="$C_RESET" -v GREEN="$C_GREEN" -v CYAN="$C_CYAN" \
+        -v ORANGE="$C_ORANGE" -v RED="$C_RED" -v BRIGHT="$C_BRIGHT_RED" \
+        -v MUTED="$C_MUTED" -v PURPLE="$C_PURPLE" '
+        function paint(c,v) { return c v RESET }
+        function latency_color(v) { return v<=20 ? GREEN : v<=40 ? CYAN : v<=75 ? ORANGE : v<=150 ? RED : BRIGHT }
+        # Delta thresholds are display guidance, not standardized bufferbloat grades.
+        function delta_color(v) { return v<=5 ? GREEN : v<=10 ? CYAN : v<=20 ? ORANGE : v<=50 ? RED : BRIGHT }
+        function ms(v) { return v=="" ? paint(MUTED,"N/A") : paint(latency_color(v),sprintf("%.3f",v)) }
+        function delta(a,b,    d) {
+            if(a=="" || b=="") return paint(MUTED,"N/A")
+            d=b-a
+            return paint(delta_color(d),sprintf("%+.3f",d))
+        }
+        function loss(v) { return v=="" ? paint(MUTED,"N/A") : paint(v==0 ? GREEN : v<1 ? ORANGE : BRIGHT,v) }
+        BEGIN {
+            split(baseline,b,","); split(loaded,l,",")
+            printf "  %s (idle %d / loaded %d replies)\n",paint(PURPLE,host),b[8]+0,l[8]+0
+            printf "    Avg:    %s -> %s ms  (delta %s ms)\n",ms(b[3]),ms(l[3]),delta(b[3],l[3])
+            printf "    Median: %s -> %s ms  (delta %s ms)\n",ms(b[2]),ms(l[2]),delta(b[2],l[2])
+            printf "    P90:    %s -> %s ms  (delta %s ms)\n",ms(b[4]),ms(l[4]),delta(b[4],l[4])
+            printf "    Loss:   %s -> %s %%\n",loss(b[6]),loss(l[6])
+        }'
+}
+pxs_bufferbloat_report() {
+    [ "$TESTIDLE" = 1 ] || return 0
+    pxs_heading "Bufferbloat Analysis ($1)"
+    printf '  Signed loaded minus pre-test RTT; other traffic may be present.\n'
+    pxs_bufferbloat_row "$PINGHOST1" "$BASELINE1" "$PINGFILE1"
+    pxs_bufferbloat_row "$PINGHOST2" "$BASELINE2" "$PINGFILE2"
+    pxs_bufferbloat_row "$PINGHOST3" "$BASELINE3" "$PINGFILE3"
+}
+
+# Idle Ping Latency Function
+measure_idle() {
+    p_log "Run $PXS_RUN_ID: idle phase started (${IDLEDUR}s)"
+    PINGFILE1=$(mktemp /tmp/measurepings1.XXXXXX) || {
+        pxs_error "Failed to create primary ping temp file"
+        exit 1
+    }
+    PINGFILE2=$(mktemp /tmp/measurepings2.XXXXXX) || {
+        pxs_error "Failed to create secondary ping temp file"
+        exit 1
+    }
+    PINGFILE3=$(mktemp /tmp/measurepings3.XXXXXX) || {
+        pxs_error "Failed to create tertiary ping temp file"
+        exit 1
+    }
+    LOADFILE=$(mktemp /tmp/measureload.XXXXXX) || {
+        pxs_error "Failed to create temporary file"
+        exit 1
+    }
+    LC_ALL=C ping "$TESTPROTO" "$PINGHOST1" > "$PINGFILE1" 2>&1 &
+    PING_PID1=$!
+    LC_ALL=C ping "$TESTPROTO" "$PINGHOST2" > "$PINGFILE2" 2>&1 &
+    PING_PID2=$!
+    LC_ALL=C ping "$TESTPROTO" "$PINGHOST3" > "$PINGFILE3" 2>&1 &
+    PING_PID3=$!
+    sample_load > "$LOADFILE" &
+    LOAD_PID=$!
+    START_TIME=$(date +%s)
+    pxs_autorate_begin
+    start_timer "$IDLEDUR" "$START_TIME"
+    sleep "$IDLEDUR"
+    pxs_autorate_stop
+    kill_timer keep
+    kill_load
+    kill_pings
+    # Waited-for ping and sampler CPU must be included in the final counters.
+    finish_load_samples || pxs_warning 'Final idle CPU sample unavailable'
+    {
+        echo &&
+        pxs_heading "Idle Latency Results" &&
+        summarize_pings "$PINGFILE1" "$PINGHOST1" &&
+        summarize_pings "$PINGFILE2" "$PINGHOST2" &&
+        summarize_pings "$PINGFILE3" "$PINGHOST3" &&
+        pxs_heading "Idle CPU Load" &&
+        summarize_load "$LOADFILE" &&
+        pxs_summarize_autorate
+    } >> "$PXS_REPORT_FILE" || {
+        backend_failed=1
+        PXS_LAST_FAILURE='Failed to buffer idle report'
+        pxs_error "$PXS_LAST_FAILURE"
+    }
+    BASELINE1=$(pxs_ping_export_stats "$PINGFILE1") || BASELINE1=''
+    BASELINE2=$(pxs_ping_export_stats "$PINGFILE2") || BASELINE2=''
+    BASELINE3=$(pxs_ping_export_stats "$PINGFILE3") || BASELINE3=''
+    if pxs_export_phase idle '' '' "$PINGFILE1" "$PINGFILE2" "$PINGFILE3" ok; then
+        p_log "Run $PXS_RUN_ID: idle phase completed successfully"
+    else
+        backend_failed=1
+        PXS_LAST_FAILURE=${PXS_LAST_FAILURE:-Failed to stage idle result}
+    fi
+    pxs_autorate_discard
+    rm -f "$PINGFILE1" "$PINGFILE2" "$PINGFILE3" "$LOADFILE"
+    if [ "$DEBUGGING" -eq 1 ]; then pxs_debug "Idle test completed"; fi
+    return "$backend_failed"
+}
+measure_direction() {
+    ULFILE=$(mktemp /tmp/pxs-iperfUL.XXXXXX) || {
+        pxs_error "Failed to create temporary file"
+        exit 1
+    }
+    DLFILE=$(mktemp /tmp/pxs-iperfDL.XXXXXX) || {
+        pxs_error "Failed to create temporary file"
+        exit 1
+    }
+    PINGFILE1=$(mktemp /tmp/measurepings1.XXXXXX) || {
+        pxs_error "Failed to create primary ping temp file"
+        exit 1
+    }
+    PINGFILE2=$(mktemp /tmp/measurepings2.XXXXXX) || {
+        pxs_error "Failed to create secondary ping temp file"
+        exit 1
+    }
+    PINGFILE3=$(mktemp /tmp/measurepings3.XXXXXX) || {
+        pxs_error "Failed to create tertiary ping temp file"
+        exit 1
+    }
+    LOADFILE=$(mktemp /tmp/measureload.XXXXXX) || {
+        pxs_error "Failed to create temporary file"
+        exit 1
+    }
+    IPERF_ERRFILE=$(mktemp /tmp/pxs-iperf-errors.XXXXXX) || {
+        pxs_error "Failed to create temporary file for throughput errors"
+        exit 1
+    }
+    if [ "$TEST_BACKEND" = iperf3 ]; then
+        IPERF_JSONFILE=$(mktemp /tmp/iperf3-json.XXXXXX) || {
+            pxs_error "Failed to create temporary file for iperf3 results"
+            exit 1
+        }
+    fi
+
+    local dir="$1"
+    IPERF_RETRYABLE=0
+    local rows
+    local measured_dl='' measured_ul=''
+    local export_phase failure_reason=''
+    p_log "Run $PXS_RUN_ID: $dir phase started (${SPEEDDUR}s, port $IPERF_PORT)"
+
+    LC_ALL=C ping "$TESTPROTO" "$PINGHOST1" > "$PINGFILE1" 2>&1 &
+    PING_PID1=$!
+    LC_ALL=C ping "$TESTPROTO" "$PINGHOST2" > "$PINGFILE2" 2>&1 &
+    PING_PID2=$!
+    LC_ALL=C ping "$TESTPROTO" "$PINGHOST3" > "$PINGFILE3" 2>&1 &
+    PING_PID3=$!
+    sample_load > "$LOADFILE" &
+    LOAD_PID=$!
+
+    iperf_ok=1
+
+    start_iperf3 "$dir" || iperf_ok=0
+    if [ "$iperf_ok" -eq 1 ]; then
+        pxs_autorate_begin
+        start_timer "$SPEEDDUR" "$(date +%s)"
+    fi
+
+    if [ "$TEST_BACKEND" = iperf3 ] && [ "$iperf_ok" -eq 1 ]; then
+        if ! wait_iperf3 "$dir" "$DLFILE" "$ULFILE"; then
+            iperf_ok=0
+        fi
+    fi
+    pxs_autorate_stop
+    kill_load
+    kill_pings
+    # Busy servers may exit early or return incomplete/zero throughput.
+    # Require a positive measurement in every direction requested.
+    if [ "$iperf_ok" -eq 1 ]; then
+        case "$dir" in
+            Bidirectional)
+                measured_dl=$(awk '{s+=$1} END {if(NR>0) printf "%.2f", s}' "$DLFILE")
+                measured_ul=$(awk '{s+=$1} END {if(NR>0) printf "%.2f", s}' "$ULFILE")
+                if ! pxs_valid_speed "$measured_dl" || ! pxs_valid_speed "$measured_ul"; then iperf_ok=0; fi
+                ;;
+            Download)
+                measured_dl=$(awk '{s+=$1} END {if(NR>0) printf "%.2f", s}' "$DLFILE")
+                pxs_valid_speed "$measured_dl" || iperf_ok=0
+                ;;
+            Upload)
+                measured_ul=$(awk '{s+=$1} END {if(NR>0) printf "%.2f", s}' "$DLFILE")
+                pxs_valid_speed "$measured_ul" || iperf_ok=0
+                ;;
+            *) iperf_ok=0 ;;
+        esac
+    fi
+    if [ "$iperf_ok" -ne 1 ]; then
+        kill_timer
+        pxs_autorate_discard
+        backend_failed=1
+        if [ "$TEST_BACKEND" = iperf3 ] \
+            && pxs_iperf_is_retryable "$IPERF_ERRFILE" "$IPERF_JSONFILE"; then
+            IPERF_RETRYABLE=1
+        fi
+        # The failed phase has no meaningful throughput, ping or CPU report.
+        # Preserve one useful error line and let the fallback loop announce
+        # the next candidate (or the terminal failure).
+        failure_reason=$(jq -r '.error // empty | strings' "$IPERF_JSONFILE" 2>/dev/null | head -n 1) || :
+        if [ -z "$failure_reason" ] && [ -s "$IPERF_ERRFILE" ]; then
+            failure_reason=$(head -n 1 "$IPERF_ERRFILE")
+        fi
+        PXS_LAST_FAILURE=${failure_reason:-iperf3 failed or returned incomplete/invalid throughput.}
+        if [ "$IPERF_RETRYABLE" = 1 ]; then
+            p_log "Run $PXS_RUN_ID: $dir phase failed on port $IPERF_PORT (retryable)"
+        else
+            p_error "Run $PXS_RUN_ID: $dir phase failed on port $IPERF_PORT: ${failure_reason:-invalid throughput}"
+        fi
+        rm -f "$DLFILE" "$ULFILE" "$PINGFILE1" "$PINGFILE2" "$PINGFILE3" \
+            "$LOADFILE" "$IPERF_ERRFILE" "${IPERF_JSONFILE:-}"
+        IPERF_JSONFILE=
+        return 1
+    fi
+
+    kill_timer keep
+    # Child CPU accounting becomes complete after the ping workers are reaped.
+    finish_load_samples || pxs_warning 'Final loaded CPU sample unavailable'
+    {
+        echo &&
+        pxs_heading "Throughput" &&
+        if [ "$dir" = "Bidirectional" ]; then
+            summarize_speed Download "$DLFILE" &&
+            summarize_speed Upload "$ULFILE"
+        else
+            summarize_speed "$dir" "$DLFILE"
+        fi &&
+
+        pxs_heading "Loaded Latency Results ($dir)" &&
+        summarize_pings "$PINGFILE1" "$PINGHOST1" &&
+        summarize_pings "$PINGFILE2" "$PINGHOST2" &&
+        summarize_pings "$PINGFILE3" "$PINGHOST3" &&
+        pxs_bufferbloat_report "$dir" &&
+
+        pxs_heading "Loaded CPU Load ($dir)" &&
+        summarize_load "$LOADFILE" &&
+        pxs_summarize_autorate
+    } >> "$PXS_LOADED_REPORT" || {
+        backend_failed=1
+        PXS_LAST_FAILURE='Failed to buffer loaded test report'
+        pxs_error "$PXS_LAST_FAILURE"
+    }
+
+    if pxs_compact_enabled; then
+        [ -z "$measured_dl" ] || PXS_SUMMARY_DL=$measured_dl
+        [ -z "$measured_ul" ] || PXS_SUMMARY_UL=$measured_ul
+        rows=$(pxs_summary_rows "$dir") || rows='  Latency unavailable'
+        if [ -n "$PXS_SUMMARY_ROWS" ]; then
+            PXS_SUMMARY_ROWS="$PXS_SUMMARY_ROWS
+$rows"
+        else
+            PXS_SUMMARY_ROWS=$rows
+        fi
+    fi
+
+    case "$dir" in
+        Bidirectional) export_phase='concurrent' ;;
+        Download) export_phase='download' ;;
+        Upload) export_phase='upload' ;;
+        *) export_phase='unknown' ;;
+    esac
+
+    pxs_export_phase "$export_phase" "$measured_dl" "$measured_ul" \
+        "$PINGFILE1" "$PINGFILE2" "$PINGFILE3" ok || {
+        backend_failed=1
+        PXS_LAST_FAILURE=${PXS_LAST_FAILURE:-Failed to stage result}
+        pxs_warning 'Failed to stage result; no history will be published'
+    }
+
+    if [ "$backend_failed" -eq 0 ]; then
+        p_log "Run $PXS_RUN_ID: $export_phase phase completed (DL ${measured_dl:-n/a} Mbps, UL ${measured_ul:-n/a} Mbps)"
+    fi
+    pxs_autorate_discard
+    rm -f "$DLFILE" "$ULFILE" \
+        "$PINGFILE1" "$PINGFILE2" "$PINGFILE3" \
+        "$LOADFILE" "$IPERF_ERRFILE" "${IPERF_JSONFILE:-}"
+    IPERF_JSONFILE=
+}
+print_usage() {
+    pxs_heading 'Usage / Options'
+    printf '  %spxs-speedtest -c -i -t 120 -n 6%s\n\n' "$C_BOLD" "$C_RESET"
+    pxs_field '-c, --concurrent' 'Simultaneous download and upload'
+    pxs_field '-s, --sequential' 'Separate download and upload'
+    pxs_field '-i, --idle' 'Explicit idle phase (optional seconds; legacy idle_duration default)'
+    pxs_field '--no-idle' 'Skip the automatic pre-test baseline'
+    pxs_field 'Automatic baseline' '15 seconds by default; independent of throughput duration'
+    pxs_field '-io, --idle-only' 'Measure idle latency only (optional seconds)'
+    pxs_field '-t, --time' 'Throughput duration (default: 60); idle-only duration in idle-only mode'
+    pxs_field '-n, --number' 'Connections per direction (default: 4)'
+    pxs_field '--export / --no-export' 'Enable or disable result publication (default: disabled)'
+    pxs_field '--export-dir' 'Override export directory'
+    pxs_field '--export-format' 'csv, jsonl, both, all, or performance'
+    pxs_field 'Defaults config' "$PXS_CONFIG_FILE (UCI)"
+    pxs_field '-H, --host' 'iperf3 hostname'
+    pxs_field '--iperf-host' 'Override default iperf3 server hostname/IP'
+    pxs_field '--iperf-port' 'Try this iperf3 port first (default: 5201)'
+    pxs_field '--iperf-port-range' 'Fallback range FIRST-LAST (default: 5201-5210)'
+    pxs_field '--no-port-fallback' 'Disable automatic iperf3 fallback for this run'
+    pxs_field '--port-fallback' 'Enable automatic iperf3 fallback for this run'
+    pxs_field '--host-fallback' 'Try configured alternate hosts after port exhaustion'
+    pxs_field '--no-host-fallback' 'Disable alternate hosts for this run'
+    pxs_field '-p, -p1, --ping' 'Primary ping target (default: 8.8.8.8)'
+    pxs_field '-P, -p2, --ping2' 'Secondary ping target (default: 68.83.80.1)'
+    pxs_field '-p3, --ping3' 'Third ping target (default: 96.120.72.81)'
+    pxs_field '-4 / -6' 'IPv4 (default) or IPv6'
+    pxs_field '-np, --no-progress' 'Hide progress bar (default: shown)'
+    pxs_field '--check' 'Validate configuration and dependencies; do not run a test'
+    pxs_field '--debug' 'Show debug configuration and exit before measurements'
+    pxs_field '--verbose' 'Show full results without the interactive summary menu'
+    pxs_field '--no-color' 'Disable ANSI styling in all CLI output'
+    pxs_field '--version' 'Print pXs-Speedtest version and exit'
+    pxs_field '--help' 'Display Help and exit'
+    pxs_field 'Results dashboard' 'https://pxsnet.org/speed-results/'
+    pxs_field 'Result exports' 'Selected formats only after full successful run'
+    printf '  iperf3: -R download, --bidir concurrent; server must permit tests.\n'
+    printf '  Busy/refused iperf3 ports trigger bounded automatic fallback (up to 16 range ports).\n'
+    printf '  Primary port range is configurable; known alternate hosts use provider ranges.\n'
+    printf '  Host fallback requires port fallback; DNS and other nonretryable errors stop the run.\n'
+}
+is_number() {
+    case "$1" in
+        "" | *[![:digit:]]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+pxs_read_config() {
+    [ -e "$PXS_CONFIG_FILE" ] || return 0
+    local dir package value
+    dir=$(dirname "$PXS_CONFIG_FILE")
+    package=$(basename "$PXS_CONFIG_FILE")
+    uci -c "$dir" show "$package" > /dev/null || {
+        pxs_error "Invalid UCI config: $PXS_CONFIG_FILE"
+        return 1
+    }
+    if value=$(uci -c "$dir" -q get "$package.general.test_speed"); then TESTSPEED="$value"; fi
+    if value=$(uci -c "$dir" -q get "$package.general.speed_duration"); then SPEEDDUR="$value"; fi
+    if value=$(uci -c "$dir" -q get "$package.general.idle_duration"); then IDLEDUR="$value"; fi
+    if value=$(uci -c "$dir" -q get "$package.general.test_idle"); then TESTIDLE="$value"; fi
+    if value=$(uci -c "$dir" -q get "$package.general.auto_baseline"); then AUTO_BASELINE="$value"; fi
+    if value=$(uci -c "$dir" -q get "$package.general.baseline_duration"); then BASELINE_DURATION="$value"; fi
+    if value=$(uci -c "$dir" -q get "$package.general.max_streams"); then MAXSTREAMS="$value"; fi
+    if value=$(uci -c "$dir" -q get "$package.general.ping_host1"); then PINGHOST1="$value"; fi
+    if value=$(uci -c "$dir" -q get "$package.general.ping_host2"); then PINGHOST2="$value"; fi
+    if value=$(uci -c "$dir" -q get "$package.general.ping_host3"); then PINGHOST3="$value"; fi
+    if value=$(uci -c "$dir" -q get "$package.general.iperf_host"); then IPERF_HOST="$value"; fi
+    if value=$(uci -c "$dir" -q get "$package.general.iperf_port"); then IPERF_PORT="$value"; fi
+    if value=$(uci -c "$dir" -q get "$package.general.iperf_fallback_enabled"); then IPERF_FALLBACK_ENABLED="$value"; fi
+    if value=$(uci -c "$dir" -q get "$package.general.iperf_fallback_range"); then IPERF_FALLBACK_RANGE="$value"; fi
+    if value=$(uci -c "$dir" -q get "$package.general.iperf_host_fallback_enabled"); then IPERF_FALLBACK_HOSTS_ENABLED="$value"; fi
+    if value=$(uci -c "$dir" -q get "$package.general.iperf_fallback_hosts"); then IPERF_FALLBACK_HOSTS="$value"; fi
+    if value=$(uci -c "$dir" -q get "$package.general.show_progress"); then SHOW_PROGRESS="$value"; fi
+    if value=$(uci -c "$dir" -q get "$package.general.test_proto"); then TESTPROTO="$value"; fi
+    if value=$(uci -c "$dir" -q get "$package.export.enabled"); then PXS_EXPORT="$value"; fi
+    if value=$(uci -c "$dir" -q get "$package.export.directory"); then PXS_RESULTS_DIR="$value"; fi
+    if value=$(uci -c "$dir" -q get "$package.export.csv"); then PXS_EXPORT_CSV="$value"; fi
+    if value=$(uci -c "$dir" -q get "$package.export.jsonl"); then PXS_EXPORT_JSONL="$value"; fi
+    if value=$(uci -c "$dir" -q get "$package.export.performance"); then PXS_EXPORT_PERFORMANCE="$value"; fi
+    if value=$(uci -c "$dir" -q get "$package.export.performance_mode"); then PXS_EXPORT_PERFORMANCE_MODE="$value"; fi
+    return 0
+}
+pxs_validate_config() {
+    local flag number host host_count=0
+    case "$IPERF_FALLBACK_HOSTS_ENABLED" in 0|1) : ;; *)
+        pxs_error 'iperf_host_fallback_enabled must be 0 or 1'
+        return 2 ;;
+    esac
+    # UCI get returns a space-delimited list. Reject glob/metacharacters before
+    # word splitting and bound the number of configured alternatives.
+    case "$IPERF_FALLBACK_HOSTS" in *[!a-zA-Z0-9_.:%\ -]*)
+        pxs_error 'Invalid iperf3 fallback host list'
+        return 2 ;;
+    esac
+    for host in $IPERF_FALLBACK_HOSTS; do
+        case "$host" in -*)
+            pxs_error 'Invalid iperf3 fallback host'
+            return 2 ;;
+        esac
+        host_count=$((host_count + 1))
+        [ "$host_count" -le 8 ] || {
+            pxs_error 'At most 8 fallback hosts are supported'
+            return 2
+        }
+    done
+    for flag in "$TESTIDLE" "$AUTO_BASELINE" "$SHOW_PROGRESS" "$PXS_EXPORT" "$PXS_EXPORT_CSV" "$PXS_EXPORT_JSONL" "$PXS_EXPORT_PERFORMANCE"; do
+        case "$flag" in 0 | 1) ;; *)
+            pxs_error 'Boolean settings must be 0 or 1'
+            return 2
+            ;;
+        esac
+    done
+    case "$TESTSPEED" in 0 | 1 | 2) ;; *)
+        pxs_error 'Invalid test mode'
+        return 2
+        ;;
+    esac
+    case "$TESTPROTO" in -4 | -6) ;; *)
+        pxs_error 'Invalid protocol'
+        return 2
+        ;;
+    esac
+    for number in "$SPEEDDUR" "$IDLEDUR" "$BASELINE_DURATION" "$MAXSTREAMS"; do
+        case "$number" in '' | 0* | *[!0-9]*)
+            pxs_error 'Expected positive decimal integer'
+            return 2
+            ;;
+        esac
+        [ "${#number}" -le 6 ] || return 2
+    done
+    for host in "$PINGHOST1" "$PINGHOST2" "$PINGHOST3" "$TESTHOST"; do
+        case "$host" in '' | -* | *[!a-zA-Z0-9_.:%-]*)
+            pxs_error 'Invalid host'
+            return 2
+            ;;
+        esac
+    done
+    case "$PXS_RESULTS_DIR" in /*) ;; *)
+        pxs_error 'Export directory must be absolute'
+        return 2
+        ;;
+    esac
+    case "$PXS_EXPORT_PERFORMANCE_MODE" in
+        0600 | 0644) ;;
+        *)
+            pxs_error 'Performance export mode must be 0600 or 0644'
+            return 2
+            ;;
+    esac
+    if [ "$PXS_EXPORT" = 1 ] && [ "$PXS_EXPORT_CSV$PXS_EXPORT_JSONL$PXS_EXPORT_PERFORMANCE" = 000 ]; then
+        pxs_error 'Enable at least one export format'
+        return 2
+    fi
+    return 0
+}
+# ------- Start of the main routine --------
+#   ARG Defaults
+TEST_BACKEND=iperf3
+TESTHOST_ARG=''
+IPERF_HOST_ARG=''
+IPERF_HOST='speedtest.nyc1.us.leaseweb.net'
+IPERF_FALLBACK_HOSTS_ENABLED=0
+IPERF_FALLBACK_HOSTS='nyc.speedtest.clouvider.net ash.speedtest.clouvider.net spd-uswb.hostkey.com speedtest.nocix.net'
+IPERF_PORT=5201
+IPERF_FALLBACK_ENABLED=1
+IPERF_FALLBACK_RANGE=5201-5210
+IPERF_RETRYABLE=0
+IPERF_PID=
+IPERF_JSONFILE=
+backend_failed=0
+PINGHOST1=8.8.8.8
+PINGHOST2=68.83.80.1
+PINGHOST3=96.120.72.81
+MAXSTREAMS=4
+TESTPROTO=-4
+TESTSPEED=2
+SPEEDDUR=60
+TESTIDLE=0
+AUTO_BASELINE=1
+BASELINE_DURATION=15
+BASELINE1=
+BASELINE2=
+BASELINE3=
+IDLE_ONLY_TIME=
+SHOW_PROGRESS=1
+CRON_MODE=0
+PXS_VERBOSE=0
+PXS_SUMMARY_QOS='Unavailable'
+PXS_SUMMARY_ROWS=''
+PXS_SUMMARY_DL=''
+PXS_SUMMARY_UL=''
+CHECK_ONLY=0
+IDLEDUR=30
+IDLEONLY=0
+# ACCEPTED1=0
+# START MAIN THREAD
+DLFILE=
+ULFILE=
+PINGFILE1=
+PINGFILE2=
+PING_PID1=
+PING_PID2=
+LOADFILE=
+QOSMATE_MISSING=
+# Read the native package first. Until migration, old installations still
+# work without rewriting or deleting the configuration shared with v2.
+if [ -z "${PXS_CONFIG_FILE:-}" ]; then
+    PXS_CONFIG_FILE=/etc/config/pxs_speedtestv3
+    if [ ! -e "$PXS_CONFIG_FILE" ] && [ ! -L "$PXS_CONFIG_FILE" ] && [ -f /root/pxsnet/configs/pxs-speedtest ]; then
+        PXS_CONFIG_FILE=/root/pxsnet/configs/pxs-speedtest
+    fi
+fi
+pxs_read_config || exit 1
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -io | --idle-only)
+            TESTIDLE=1
+            TESTSPEED=0
+            IDLEONLY=1
+            shift 1
+            is_number "$1" && {
+                IDLEDUR=$1
+                IDLE_ONLY_TIME=
+                shift 1
+            }
+            ;;
+        -i | --idle)
+            TESTIDLE=1
+            shift 1
+            is_number "$1" && {
+                IDLEDUR=$1
+                IDLE_ONLY_TIME=
+                shift 1
+            }
+            ;;
+        --no-idle)
+            TESTIDLE=0
+            AUTO_BASELINE=0
+            shift
+            ;;
+        -s | --sequential)
+            TESTSPEED=1
+            shift 1
+            is_number "$1" && {
+                SPEEDDUR=$1
+                shift 1
+            }
+            ;;
+        -c | --concurrent)
+            TESTSPEED=2
+            shift 1
+            is_number "$1" && {
+                SPEEDDUR=$1
+                shift 1
+            }
+            ;;
+        -np | --no-progress)
+            SHOW_PROGRESS=0
+            shift
+            ;;
+        --verbose)
+            PXS_VERBOSE=1
+            shift
+            ;;
+        --no-color)
+            PXS_NO_COLOR=1
+            shift
+            ;;
+        -silent | --silent)
+            CRON_MODE=1
+            shift
+            ;;
+        -cron | --cron-mode)
+            CRON_MODE=1
+            shift
+            ;;
+        -4 | -6)
+            TESTPROTO=$1
+            shift 1
+            ;;
+        -H | --host)
+            case "$2" in
+                "")
+                    echo "Missing hostname"
+                    exit 1
+                    ;;
+                *)
+                    TESTHOST_ARG="$2"
+                    shift 2
+                    ;;
+            esac
+            ;;
+        --export)
+            PXS_EXPORT=1
+            shift
+            ;;
+        --no-export)
+            PXS_EXPORT=0
+            shift
+            ;;
+        --export-dir)
+            [ -n "${2:-}" ] || exit 2
+            PXS_RESULTS_DIR="$2"
+            shift 2
+            ;;
+        --export-format)
+            case "${2:-}" in
+                csv)
+                    PXS_EXPORT_CSV=1
+                    PXS_EXPORT_JSONL=0
+                    PXS_EXPORT_PERFORMANCE=0
+                    ;;
+                jsonl)
+                    PXS_EXPORT_CSV=0
+                    PXS_EXPORT_JSONL=1
+                    PXS_EXPORT_PERFORMANCE=0
+                    ;;
+                both)
+                    PXS_EXPORT_CSV=1
+                    PXS_EXPORT_JSONL=1
+                    PXS_EXPORT_PERFORMANCE=0
+                    ;;
+                all)
+                    PXS_EXPORT_CSV=1
+                    PXS_EXPORT_JSONL=1
+                    PXS_EXPORT_PERFORMANCE=1
+                    ;;
+                performance)
+                    PXS_EXPORT_CSV=0
+                    PXS_EXPORT_JSONL=0
+                    PXS_EXPORT_PERFORMANCE=1
+                    ;;
+                *)
+                    pxs_error 'Invalid export format'
+                    exit 2
+                    ;;
+            esac
+            shift 2
+            ;;
+        --iperf-host)
+            [ -n "${2:-}" ] || {
+                pxs_error 'Missing --iperf-host'
+                exit 2
+            }
+            IPERF_HOST_ARG="$2"
+            shift 2
+            ;;
+        --iperf-port)
+            is_number "${2:-}" && [ "${#2}" -le 5 ] && [ "$2" -ge 1 ] && [ "$2" -le 65535 ] || {
+                pxs_error 'iperf3 port must be between 1 and 65535'
+                exit 2
+            }
+            IPERF_PORT="$2"
+            shift 2
+            ;;
+        --iperf-port-range)
+            [ -n "${2:-}" ] || {
+                pxs_error 'Missing fallback port range FIRST-LAST'
+                exit 2
+            }
+            IPERF_FALLBACK_RANGE="$2"
+            IPERF_FALLBACK_ENABLED=1
+            shift 2
+            ;;
+        --no-port-fallback)
+            IPERF_FALLBACK_ENABLED=0
+            shift
+            ;;
+        --port-fallback)
+            IPERF_FALLBACK_ENABLED=1
+            shift
+            ;;
+        --host-fallback)
+            IPERF_FALLBACK_HOSTS_ENABLED=1
+            shift
+            ;;
+        --no-host-fallback)
+            IPERF_FALLBACK_HOSTS_ENABLED=0
+            shift
+            ;;
+        -t | --time)
+            is_number "$2" || {
+                echo "Missing duration"
+                exit 1
+            }
+            IDLE_ONLY_TIME=$2
+            SPEEDDUR=$2
+            shift 2
+            ;;
+        -p | -p1 | --ping)
+            case "$2" in
+                "")
+                    pxs_error "Input for -p/--ping is missing"
+                    exit 1
+                    ;;
+                *)
+                    PINGHOST1="$2"
+                    shift 2
+                    ;;
+            esac
+            ;;
+        -P | -p2 | --ping2)
+            case "$2" in
+                "")
+                    pxs_error "Input for -p2/--ping2 is missing"
+                    exit 1
+                    ;;
+                *)
+                    PINGHOST2="$2"
+                    shift 2
+                    ;;
+            esac
+            ;;
+        -p3 | --ping3)
+            case "$2" in
+                "")
+                    pxs_error "Input for -p3/--ping3 is missing"
+                    exit 1
+                    ;;
+                *)
+                    PINGHOST3="$2"
+                    shift 2
+                    ;;
+            esac
+            ;;
+        -n | --number)
+            is_number "$2" || {
+                pxs_error "Missing number of streams"
+                exit 1
+            }
+            MAXSTREAMS=$2
+            shift 2
+            ;;
+        --check)
+            CHECK_ONLY=1
+            shift
+            ;;
+        --debug)
+            DEBUGGING=1
+            shift
+            ;;
+        --version)
+            printf 'pXs-Speedtest %s\n' "$PXS_SPEEDTEST_VERSION"
+            exit 0
+            ;;
+        --help)
+            print_usage
+            exit 0
+            ;;
+        -qos-on | -qos-off)
+            pxs_error 'QoSmate toggles are unsupported; pXs-Speedtest only reports QoSmate status.'
+            exit 2
+            ;;
+        --)
+            shift
+            break
+            ;;
+        *)
+            pxs_error "Unrecognized argument: $1"
+            sleep 2
+            print_usage >&2
+            exit 2
+            ;;
+    esac
+done
+TESTHOST="${IPERF_HOST_ARG:-${TESTHOST_ARG:-$IPERF_HOST}}"
+CONFIGURED_HOST=$TESTHOST
+CONFIGURED_PORT=$IPERF_PORT
+pxs_validate_config || exit 2
+[ "$TESTSPEED" = 0 ] || pxs_iperf_validate_port_settings || exit 2
+[ "$TESTSPEED" != 0 ] || IDLEONLY=1
+# Existing test_idle=0 configurations gain the new baseline automatically.
+# Explicit idle settings retain their duration; auto_baseline=0 opts out.
+if [ "$TESTSPEED" = 0 ]; then
+    [ -z "$IDLE_ONLY_TIME" ] || IDLEDUR="$IDLE_ONLY_TIME"
+else
+    IDLEONLY=0
+    if [ "$TESTIDLE" = 0 ] && [ "$AUTO_BASELINE" = 1 ]; then
+        TESTIDLE=1
+        IDLEDUR="$BASELINE_DURATION"
+    fi
+fi
+if [ "$TESTIDLE" = 0 ] && [ "$TESTSPEED" = 0 ]; then
+    print_usage
+    exit 2
+fi
+check_dependencies || exit 1
+sleep 0.5
+if [ "$dep_checked_status" -eq 1 ]; then
+    check_dependencies || exit 1
+    sleep 0.5
+fi
+if [ "$QOSMATE_MISSING" = 0 ]; then
+    pxs_test_overview
+    sleep 0.5
+    if [ "$IDLEONLY" -eq 0 ]; then
+        pxs_qos_overview
+        sleep 0.5
+    else
+        pxs_qos_overview 0
+    fi
+else
+    pxs_test_overview
+    sleep 0.5
+fi
+if [ "$PXS_EXPORT" = 1 ]; then
+    pxs_export_overview
+    sleep 0.5
+fi
+if [ "$CHECK_ONLY" = 1 ]; then
+    # Check-only still provides a one-shot snapshot without starting a worker.
+    if [ "$PXS_AUTORATE_ENABLED" = 1 ]; then 
+        pxs_autorate_runtime 
+    fi
+    pxs_success 'Configuration and dependency checks passed; no test executed.'
+    exit 0
+fi
+if [ "$DEBUGGING" = 1 ]; then
+    pxs_debug 'Debug mode enabled; exiting here. [line]2579'
+    exit 0
+fi
+PXS_REPORT_FILE=$(mktemp /tmp/pxs-speedtest-report.XXXXXX) || {
+    pxs_error 'Cannot create temporary report file'
+    exit 1
+}
+PXS_LOADED_REPORT=$(mktemp /tmp/pxs-speedtest-loaded.XXXXXX) || {
+    rm -f "$PXS_REPORT_FILE"
+    PXS_REPORT_FILE=''
+    pxs_error 'Cannot create temporary loaded report'
+    exit 1
+}
+PXS_RUN_START=$(date +%s)
+PXS_RUN_ID="${PXS_RUN_START}-$$"
+p_log "Run $PXS_RUN_ID started ($PXS_SPEEDTEST_VERSION, mode=$TESTSPEED, idle=$TESTIDLE, export=$PXS_EXPORT, autorate=$PXS_AUTORATE_STATE)"
+trap kill_background_and_exit HUP INT TERM
+trap 'pxs_autorate_discard; pxs_discard_staged_run; pxs_discard_report' EXIT
+pxs_stage_run || exit 1
+if [ "$TESTIDLE" -eq "1" ]; then
+    if [ "$IDLEONLY" -eq "1" ]; then
+        pxs_heading "pXs-Network Idle Latency Only Test"
+    else
+        pxs_heading "pXs-Network Idle Latency Test"
+    fi
+    pxs_note "Starting idle latency test"
+    measure_idle
+    if [ "${backend_failed:-0}" -ne 0 ]; then
+        PXS_LAST_FAILURE=${PXS_LAST_FAILURE:-Idle results staging failed}
+        pxs_error 'Idle results staging failed; no results will be published'
+        cleanupandexit
+    fi
+    if [ "$TESTSPEED" -eq 0 ] && [ "$TESTIDLE" -eq 1 ]; then
+        pxs_publish_staged_run || backend_failed=1
+        if [ "${backend_failed:-0}" -eq 0 ]; then
+            p_log 'Test complete - results ready'
+        else
+            PXS_LAST_FAILURE=${PXS_LAST_FAILURE:-Idle test result publication failed}
+            pxs_error 'Idle test result publication failed'
+        fi
+        cleanupandexit
+    else
+        pxs_success 'Idle baseline captured'
+        cleanup
+    fi
+    echo
+fi
+if [ "$TESTSPEED" -ne 0 ]; then
+    pxs_heading "pXs-Speedtest ${PXS_SPEEDTEST_VERSION}"
+    pxs_note "Starting Loaded Latency Test"
+    # Each complete attempt uses one host and port; partial attempts are never published.
+    if pxs_run_iperf_with_fallback; then
+        backend_failed=0
+        p_log 'Test complete - results ready'
+    else
+        backend_failed=1
+        pxs_error 'iperf3 failed on all eligible endpoints or stopped on a nonretryable error'
+    fi
+    cleanupandexit
+fi
