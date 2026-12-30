@@ -9,12 +9,12 @@
   Engineered for low latency. Validated by data.
 </p>
 <p align="center">
-  <code>OpenWrt</code> · <code>pXs-Speedtest v3</code> · <code>HTML / CSS / JavaScript</code> · <code>CSV / JSONL / JSON</code>
+  <code>OpenWrt</code> · <code>pXs-Speedtest v3</code> · <code>BusyBox ash / iperf3</code> · <code>CSV / JSONL / JSON</code>
 </p>
 
 iperf3-based OpenWrt / BusyBox ash diagnostics with a standalone renderer and optional centralized logging.
 
-This repository contains the standalone v3 measurement engine.
+For browser-based history, charts and per-run analysis, use the optional [pXs-Speedtest Analytics](https://github.com/unr3al1089/pxs-speedtest-analytics) dashboard. The CLI works independently.
 
 pXs-Speedtest v3 does not support the legacy `-auto` option. Update existing scripts and scheduled jobs to call `pxs-speedtest-v3` directly.
 
@@ -130,13 +130,13 @@ When performance export is enabled, the phase JSON additionally contains an opti
 
 ## Web results dashboard
 
-The `speed-results/` directory contains the standard and LuCI history dashboards, Measurement Details and the existing LibreQoS integration. Both history views accept CSV or JSONL (or merge both by run, phase and epoch), show only iperf3 measurements, and provide an Autorate state filter plus ON/OFF comparison of loaded-phase means. Older measurement history is not deleted or relabeled as iperf3; historical rows without recorded state remain Unknown. The details page can identify enabled Autorate in older supplemental performance JSON containing the telemetry object.
+[pXs-Speedtest Analytics](https://github.com/unr3al1089/pxs-speedtest-analytics) is a separate, read-only dashboard. Follow its [deployment guide](https://github.com/unr3al1089/pxs-speedtest-analytics#deployment) to install the static assets while preserving existing measurements.
 
-The widened Measurement Details report uses up to 2400 CSS pixels on desktop, with responsive grids and a separately constrained banner. When Autorate is enabled and performance export is selected, each successful phase sidecar includes an `autorate_config` snapshot of the UCI values read at test startup. It records the configured rates, base/min/max rate policies (fixed kbps or automatic percentages), control interval, reflectors, logging and history settings, thresholds, refractory waits and adjustment factors. The report shows this snapshot under Recorded test information, never current router settings. Older enabled measurements without a configuration snapshot display an explicit unavailable notice; disabled measurements omit the panel. Missing numeric settings remain null rather than being invented. The CLI's existing auto-rate default policy descriptions are preserved.
+- Export CSV or JSONL history to the dashboard's `data/` directory, typically `/www/speed-results/data/` on OpenWrt.
+- Keep idle latency enabled for same-run bufferbloat comparisons. Loaded-only runs still appear in history.
+- Enable performance exports for per-phase CPU and ping traces. When available, Autorate charts and configuration reflect the recorded test.
 
-The details page includes all nine Autorate distribution rows and five elapsed-time charts: upload and download shaping versus achieved rates, current versus baseline latency, upload/download utilization, and signed latency delta. The phase selector displays only enabled phases, and missing samples are never replaced with zero. All plots are local SVG; no external chart library is required.
-
-To deploy, copy the four HTML files and two JavaScript files from `speed-results/` to `/www/speed-results/`, preserving the existing router-side `data/` directory. Update the CLI too so new measurements record ON/OFF state in history. Do not replace live history with the repository's historical sample data.
+Restrict access to authorized clients. Measurement files can reveal network endpoints and router settings.
 
 ## Offline regression suite
 
