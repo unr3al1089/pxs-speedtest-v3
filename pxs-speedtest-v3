@@ -3,8 +3,8 @@
 set -o pipefail
 # Keep parsed values and machine-readable decimals independent of the caller.
 export LC_ALL=C
-# pXs-Speedtest v3.0 — standalone OpenWrt/BusyBox iperf3 diagnostics beta
-PXS_SPEEDTEST_VERSION="v3.2.0"
+# pXs-Speedtest v3 — standalone OpenWrt/BusyBox iperf3 diagnostics
+PXS_SPEEDTEST_VERSION="v3.2.1"
 PXS_SCRIPT="pXs-Speedtest-v3"
 
 ############################################
