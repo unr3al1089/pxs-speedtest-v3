@@ -366,7 +366,7 @@ if grep -F "$esc" "$tmp/output" >/dev/null; then fail '--no-color error emitted 
 rm -f "$LOGGER_MARKER"
 
 run --version
-assert_text 'pXs-Speedtest v3\.1\.1'
+assert_text 'pXs-Speedtest v3\.2\.0'
 run --help --no-color
 assert_text 'Defaults config.*config'
 assert_text 'no-color'
