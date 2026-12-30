@@ -1,5 +1,5 @@
 #!/bin/sh
-# Offline regression suite for the standalone v3 beta. No live network traffic.
+# Offline regression suite for the standalone v3. No live network traffic.
 set -eu
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
 SCRIPT="$ROOT/pxs-speedtest-v3"
@@ -365,8 +365,14 @@ assert_text 'iperf3 port must be between 1 and 65535'
 if grep -F "$esc" "$tmp/output" >/dev/null; then fail '--no-color error emitted ANSI'; fi
 rm -f "$LOGGER_MARKER"
 
+# Read the standalone script's declaration without executing its startup code.
+expected_version=$(sed -n 's/^PXS_SPEEDTEST_VERSION="\([^"]*\)"$/\1/p' "$SCRIPT")
+printf '%s\n' "$expected_version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' ||
+    fail 'missing or invalid PXS_SPEEDTEST_VERSION'
 run --version
-assert_text 'pXs-Speedtest v3\.1\.1'
+printf 'pXs-Speedtest %s\n' "$expected_version" >"$tmp/expected-version"
+cmp -s "$tmp/expected-version" "$tmp/output" ||
+    fail "expected --version to print pXs-Speedtest $expected_version"
 run --help --no-color
 assert_text 'Defaults config.*config'
 assert_text 'no-color'

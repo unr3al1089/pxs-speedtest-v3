@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.2.1] - 2026-12-30
+
+### Changed
+- Promoted the standalone v3 CLI to stable. Measurement and export behavior is unchanged.
+
+### Fixed
+- The offline smoke suite now checks the exact `--version` output against the executable’s version declaration. A stale test expectation caused valid v3.2.0 builds to fail validation.
+
+## [3.2.0] - 2026-12-30
+
 ### Added
 - Standalone public repository scaffolding (`LICENSE`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `.gitignore`, and GitHub Actions CI workflow).
 

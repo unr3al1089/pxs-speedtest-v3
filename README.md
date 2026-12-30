@@ -1,4 +1,4 @@
-# pXs-Speedtest v3.2.0 Beta
+# pXs-Speedtest v3.2.1
 
 <p align="center">
   <img src="docs/pxs-speedtest-v3-git.jpeg" alt="pXs-Speedtest Infographic" width="100%">
@@ -14,7 +14,7 @@
 
 iperf3-based OpenWrt / BusyBox ash diagnostics with a standalone renderer and optional centralized logging.
 
-The earlier `pxs-speedtest/v3` and v2 directories are separate; this directory contains the standalone beta.
+This repository contains the standalone v3 measurement engine.
 
 pXs-Speedtest v3 does not support the legacy `-auto` option. Update existing scripts and scheduled jobs to call `pxs-speedtest-v3` directly.
 
@@ -162,4 +162,4 @@ Throughput tests require iperf3 and jq. Confirm the endpoint permits bidirection
 
 Multi-file result publication is not transactional; avoid simultaneous writers. A publication failure can leave CSV updated without JSONL, and may also be reported as an iperf3 endpoint failure. This pre-existing limitation is a separate follow-up. Performance JSON is replaced atomically per file with explicit UCI permissions (0644 by default, 0600 for owner-only access); aggregate CSV/JSONL permissions are separate. The default export directory is under /www and may expose diagnostics to web clients.
 
-Development status: beta. Verify the smoke suite and actual router traffic/exports before release.
+**Stable release.** Run the offline smoke suite before installation. Verify live measurements and exports on your target platform.
