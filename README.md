@@ -1,7 +1,7 @@
 # pXs-Speedtest v3.2.1
 
 <p align="center">
-  <img src="docs/pxs-speedtest-v3-git.jpeg" alt="pXs-Speedtest Infographic" width="100%">
+  <img src="docs/pxs-speedtest-v3-git.jpeg" alt="pXs-Speedtest v3 CLI for OpenWrt and Linux. Measure iperf3 throughput, idle and loaded latency, bufferbloat, QoSmate Autorate and per-core CPU usage. Export CSV, JSONL and JSON." width="100%">
 </p>
 <h1 align="center">pXs-Network | Speedtest v3</h1>
 <p align="center">
